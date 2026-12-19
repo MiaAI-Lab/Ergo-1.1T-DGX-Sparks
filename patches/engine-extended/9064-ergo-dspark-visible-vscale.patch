@@ -1,0 +1,157 @@
+--- a/zig/kernels/cuda/ergo/dspark.cu
++++ b/zig/kernels/cuda/ergo/dspark.cu
+@@ -830,7 +830,7 @@
+     }
+ }
+
+-// TensorCore GQA Block-Attention for DSpark Scaled FP8 E4M3 KV cache (168 regs, 0 spills, 33.3 KiB SMEM -> 3 blk/SM!).
++// TensorCore GQA Block-Attention for DSpark scaled FP8 E4M3 or rotated S8 KV.
+ // Grid: (n_kv, S, nch), Block: 128.
+ template <bool IS_S8>
+ __device__ __forceinline__ void dspark_attn_byte_tc_body(
+@@ -919,7 +919,7 @@
+ #pragma unroll
+     for (int nt = 0; nt < 16; ++nt) o_acc[nt][0] = o_acc[nt][1] = o_acc[nt][2] = o_acc[nt][3] = 0.0f;
+     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+-    float prev_tv = 1.0f, inv_tv = 1.0f;
++    float prev_tv0 = 1.0f, prev_tv1 = 1.0f;
+
+     __shared__ __align__(16) uint8_t sm_k_raw[2][32][128];
+     __shared__ __align__(16) uint8_t sm_v_raw[2][32][128];
+@@ -992,16 +992,40 @@
+         }
+         __syncthreads();
+
+-        float vm = fabsf(Vsc[st][lane]);
+-#pragma unroll
+-        for (int off = 16; off > 0; off >>= 1) vm = fmaxf(vm, __shfl_xor_sync(0xffffffffu, vm, off));
+-        const float tv = (vm > 1e-30f) ? ((ti > 0 && vm <= prev_tv && vm * 64.0f >= prev_tv) ? prev_tv : vm) : 1.0f;
+-        const bool tv_same = (ti > 0 && tv == prev_tv);
+-        if (!tv_same) inv_tv = 1.0f / tv;
+-
+         if (warp_live) {
+             const int n_valid = min(32, s_meta[1] - p_base);
+             const bool interior = (n_valid == 32) && (p_base >= s_meta[3]) && (p_base + 31 < s_meta[4]);
++            // G=8: the warp serves two query positions. A masked key must not
++            // influence either row's FP16 weights through a shared V scale.
++            int lo0 = 0, lo1 = 0, hi0 = 0, hi1 = 0;
++            float vm0, vm1;
++            const float mag = fabsf(Vsc[st][lane]);
++            if (interior) {
++                vm0 = mag;
++#pragma unroll
++                for (int off = 16; off > 0; off >>= 1)
++                    vm0 = fmaxf(vm0, __shfl_xor_sync(0xffffffffu, vm0, off));
++                vm1 = vm0;
++            } else {
++                hi0 = s_meta[5] + (is_causal ? qi0 / G + 1 : B);
++                hi1 = s_meta[5] + (is_causal ? qi1 / G + 1 : B);
++                lo0 = (hi0 > window) ? (hi0 - window) : 0;
++                lo1 = (hi1 > window) ? (hi1 - window) : 0;
++                const int key = p_base + lane;
++                vm0 = (lane < n_valid && key >= lo0 && key < hi0) ? mag : 0.0f;
++                vm1 = (lane < n_valid && key >= lo1 && key < hi1) ? mag : 0.0f;
++#pragma unroll
++                for (int off = 16; off > 0; off >>= 1) {
++                    vm0 = fmaxf(vm0, __shfl_xor_sync(0xffffffffu, vm0, off));
++                    vm1 = fmaxf(vm1, __shfl_xor_sync(0xffffffffu, vm1, off));
++                }
++            }
++            // Even a full tile can follow a boundary with different running scales.
++            const bool has0 = m0 != -INFINITY, has1 = m1 != -INFINITY;
++            const float tv0 = (vm0 > 1e-30f) ? ((has0 && vm0 <= prev_tv0 && vm0 * 64.0f >= prev_tv0) ? prev_tv0 : vm0) : (has0 ? prev_tv0 : 1.0f);
++            const float tv1 = (vm1 > 1e-30f) ? ((has1 && vm1 <= prev_tv1 && vm1 * 64.0f >= prev_tv1) ? prev_tv1 : vm1) : (has1 ? prev_tv1 : 1.0f);
++            const float inv_tv0 = 1.0f / tv0, inv_tv1 = 1.0f / tv1;
++
+             float s_tile[4][4];
+ #pragma unroll
+             for (int nt = 0; nt < 4; ++nt) s_tile[nt][0] = s_tile[nt][1] = s_tile[nt][2] = s_tile[nt][3] = 0.0f;
+@@ -1029,11 +1053,6 @@
+                     rmax1 = fmaxf(rmax1, fmaxf(s_tile[nt][2], s_tile[nt][3]));
+                 }
+             } else {
+-                const int p0_s = s_meta[5];
+-                const int hi0 = is_causal ? (p0_s + (qi0 / G) + 1) : (p0_s + B);
+-                const int hi1 = is_causal ? (p0_s + (qi1 / G) + 1) : (p0_s + B);
+-                const int lo0 = (hi0 > window) ? (hi0 - window) : 0;
+-                const int lo1 = (hi1 > window) ? (hi1 - window) : 0;
+ #pragma unroll
+                 for (int nt = 0; nt < 4; ++nt) {
+                     const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
+@@ -1054,8 +1073,8 @@
+
+             const float f0 = (m0 == -INFINITY) ? 0.0f : ((m0 == rmax0) ? 1.0f : exp2f(m0 - rmax0));
+             const float f1 = (m1 == -INFINITY) ? 0.0f : ((m1 == rmax1) ? 1.0f : exp2f(m1 - rmax1));
+-            const float tv_ratio = tv_same ? 1.0f : (prev_tv * inv_tv);
+-            const float rs0 = f0 * tv_ratio, rs1 = f1 * tv_ratio;
++            const float rs0 = f0 * (tv0 == prev_tv0 ? 1.0f : prev_tv0 * inv_tv0);
++            const float rs1 = f1 * (tv1 == prev_tv1 ? 1.0f : prev_tv1 * inv_tv1);
+             if (ti > 0 && (rs0 != 1.0f || rs1 != 1.0f)) {
+ #pragma unroll
+                 for (int nt = 0; nt < 16; ++nt) {
+@@ -1063,16 +1082,19 @@
+                     o_acc[nt][2] *= rs1; o_acc[nt][3] *= rs1;
+                 }
+             }
+-            l0 *= f0; l1 *= f1; m0 = rmax0; m1 = rmax1; prev_tv = tv;
++            l0 *= f0; l1 *= f1; m0 = rmax0; m1 = rmax1; prev_tv0 = tv0; prev_tv1 = tv1;
+             const float m0_sub = (m0 == -INFINITY) ? 0.0f : m0;
+             const float m1_sub = (m1 == -INFINITY) ? 0.0f : m1;
+
++            auto weight = [](float p, float v, float inv) {
++                return p > 0.0f ? p * (v * inv) : 0.0f;
++            };
+             uint32_t p_reg[2][4];
+ #pragma unroll
+             for (int kt = 0; kt < 2; ++kt) {
+                 const int nt0 = kt * 2, nt1 = nt0 + 1;
+-                const float v00 = Vsc[st][nt0 * 8 + 2 * t] * inv_tv, v01 = Vsc[st][nt0 * 8 + 2 * t + 1] * inv_tv;
+-                const float v10 = Vsc[st][nt1 * 8 + 2 * t] * inv_tv, v11 = Vsc[st][nt1 * 8 + 2 * t + 1] * inv_tv;
++                const float v00 = Vsc[st][nt0 * 8 + 2 * t], v01 = Vsc[st][nt0 * 8 + 2 * t + 1];
++                const float v10 = Vsc[st][nt1 * 8 + 2 * t], v11 = Vsc[st][nt1 * 8 + 2 * t + 1];
+                 const float p00 = interior ? exp2f(s_tile[nt0][0] - m0_sub) : ((s_tile[nt0][0] == -INFINITY) ? 0.0f : exp2f(s_tile[nt0][0] - m0_sub));
+                 const float p01 = interior ? exp2f(s_tile[nt0][1] - m0_sub) : ((s_tile[nt0][1] == -INFINITY) ? 0.0f : exp2f(s_tile[nt0][1] - m0_sub));
+                 const float p10 = interior ? exp2f(s_tile[nt0][2] - m1_sub) : ((s_tile[nt0][2] == -INFINITY) ? 0.0f : exp2f(s_tile[nt0][2] - m1_sub));
+@@ -1083,10 +1105,10 @@
+                 const float q11 = interior ? exp2f(s_tile[nt1][3] - m1_sub) : ((s_tile[nt1][3] == -INFINITY) ? 0.0f : exp2f(s_tile[nt1][3] - m1_sub));
+                 l0 += p00 + p01 + q00 + q01;
+                 l1 += p10 + p11 + q10 + q11;
+-                p_reg[kt][0] = pack_f16_ds(p00 * v00, p01 * v01);
+-                p_reg[kt][1] = pack_f16_ds(p10 * v00, p11 * v01);
+-                p_reg[kt][2] = pack_f16_ds(q00 * v10, q01 * v11);
+-                p_reg[kt][3] = pack_f16_ds(q10 * v10, q11 * v11);
++                p_reg[kt][0] = pack_f16_ds(weight(p00, v00, inv_tv0), weight(p01, v01, inv_tv0));
++                p_reg[kt][1] = pack_f16_ds(weight(p10, v00, inv_tv1), weight(p11, v01, inv_tv1));
++                p_reg[kt][2] = pack_f16_ds(weight(q00, v10, inv_tv0), weight(q01, v11, inv_tv0));
++                p_reg[kt][3] = pack_f16_ds(weight(q10, v10, inv_tv1), weight(q11, v11, inv_tv1));
+             }
+ #pragma unroll
+             for (int kt = 0; kt < 2; ++kt) {
+@@ -1111,8 +1133,8 @@
+     l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+     l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+     if (nch == 1) {
+-        const float inv0 = (l0 > 0.0f) ? (prev_tv / l0) : 0.0f;
+-        const float inv1 = (l1 > 0.0f) ? (prev_tv / l1) : 0.0f;
++        const float inv0 = (l0 > 0.0f) ? (prev_tv0 / l0) : 0.0f;
++        const float inv1 = (l1 > 0.0f) ? (prev_tv1 / l1) : 0.0f;
+         if (qi0 < M_tot) {
+             __nv_bfloat16* dp = direct_out + ((size_t)(s * B + qi0 / G) * n_q + (kvh * G + qi0 % G)) * 128;
+ #pragma unroll
+@@ -1130,14 +1152,14 @@
+             if (t == 0) { p_ml[((size_t)ch * ch_q_stride + qidx) * 2 + 0] = m0; p_ml[((size_t)ch * ch_q_stride + qidx) * 2 + 1] = l0; }
+             float* dp = p_out + ((size_t)ch * ch_q_stride + qidx) * 128;
+ #pragma unroll
+-            for (int nt = 0; nt < 16; ++nt) *reinterpret_cast<float2*>(dp + nt * 8 + 2 * t) = make_float2(o_acc[nt][0] * prev_tv, o_acc[nt][1] * prev_tv);
++            for (int nt = 0; nt < 16; ++nt) *reinterpret_cast<float2*>(dp + nt * 8 + 2 * t) = make_float2(o_acc[nt][0] * prev_tv0, o_acc[nt][1] * prev_tv0);
+         }
+         if (qi1 < M_tot) {
+             const size_t qidx = (size_t)(s * B + qi1 / G) * n_q + (kvh * G + qi1 % G);
+             if (t == 0) { p_ml[((size_t)ch * ch_q_stride + qidx) * 2 + 0] = m1; p_ml[((size_t)ch * ch_q_stride + qidx) * 2 + 1] = l1; }
+             float* dp = p_out + ((size_t)ch * ch_q_stride + qidx) * 128;
+ #pragma unroll
+-            for (int nt = 0; nt < 16; ++nt) *reinterpret_cast<float2*>(dp + nt * 8 + 2 * t) = make_float2(o_acc[nt][2] * prev_tv, o_acc[nt][3] * prev_tv);
++            for (int nt = 0; nt < 16; ++nt) *reinterpret_cast<float2*>(dp + nt * 8 + 2 * t) = make_float2(o_acc[nt][2] * prev_tv1, o_acc[nt][3] * prev_tv1);
+         }
+     }
+ }

@@ -1,0 +1,1647 @@
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -364,6 +364,7 @@
+ /// A backend's words for its own refusals (a request it cannot serve); null: the error's name.
+ pub const Explain = struct { ctx: ?*anyopaque = null, text: *const fn (ctx: ?*anyopaque, err: anyerror) ?[]const u8 };
+
++pub const TpSource = @import("engine_status.zig").TpSource;
+ pub const HealthSource = @import("engine_status.zig").HealthSource;
+ pub const Memory = @import("engine_status.zig").Memory;
+ pub const MemorySource = @import("engine_status.zig").MemorySource;
+@@ -415,6 +416,8 @@
+         /// Ends a request between rounds; its ``finished`` (cancelled) still arrives. Unknown ids are ignored.
+         cancel: *const fn (ctx: *anyopaque, id: Id) void,
+         status: *const fn (ctx: *anyopaque, out: *Status, stream_tokens: []u32) void,
++        /// Optional read-only rank observations while the caller owns this engine's lifetime.
++        observe_tp: ?*const fn (ctx: *anyopaque, out: *Status.Tp) bool = null,
+         /// Device memory in bytes, the peak since the last reset; null when the backend keeps no count.
+         memory: *const fn (ctx: *anyopaque, reset_peak: bool) ?Memory,
+         /// The engine's queue as a keepalive target, or null when the backend is not Metal.
+@@ -484,6 +487,16 @@
+     pub fn status(e: Engine, out: *Status, stream_tokens: []u32) void {
+         e.vtable.status(e.ctx, out, stream_tokens);
+     }
++    /// For a metrics scrape only. Hold the same lifetime guard for both reads:
++    /// no park, close, or engine replacement may interleave with the observer.
++    pub fn statusForMetrics(e: Engine, out: *Status, stream_tokens: []u32) void {
++        e.status(out, stream_tokens);
++        out.tp = null;
++        const observe = e.vtable.observe_tp orelse return;
++        if (!out.healthy or out.warming) return;
++        var sample: Status.Tp = .{};
++        if (observe(e.ctx, &sample)) out.tp = sample;
++    }
+     pub fn memory(e: Engine, reset_peak: bool) ?Memory {
+         return e.vtable.memory(e.ctx, reset_peak);
+     }
+--- a/zig/src/core/engine_status.zig
++++ b/zig/src/core/engine_status.zig
+@@ -18,6 +18,15 @@
+     read: *const fn (*anyopaque) ?Status.FsrCache,
+ };
+
++/// A scrape-only observer over an existing engine. It must not enter a GPU
++/// context, issue a collective or retain the output pointer after returning.
++pub const TpSource = struct {
++    ctx: *anyopaque,
++    read: *const fn (*anyopaque, *Status.Tp) bool,
++    /// Proven by the host after disk, prompt store and page pool installation.
++    spill_disabled: bool = false,
++};
++
+ pub const Memory = struct { active: u64 = 0, cache: u64 = 0, peak: u64 = 0, pinned: u64 = 0, limit: ?u64 = null };
+
+ /// A backend's own memory counts for LaneHost; read from HTTP threads, so it must not touch the GPU.
+@@ -36,6 +45,8 @@
+     disk: ?DiskCache = null,
+     /// The FSR SSD-expert cache's copied snapshot: null when FSR is off.
+     fsr: ?FsrCache = null,
++    /// Set only by Engine.statusForMetrics, never by the generation loop.
++    tp: ?Tp = null,
+     /// Requests in prefill or decode, and those waiting for a lane.
+     running: u32 = 0,
+     waiting: u32 = 0,
+@@ -55,6 +66,28 @@
+     fill_unknown: bool = false,
+     /// Changes whenever the filling set does: a reader pairs its drain samples with one fill.
+     fill_run: u64 = 0,
++
++    pub const Tp = struct {
++        pub const Rank = struct {
++            kv_bytes: u64 = 0,
++            snapshot_bytes: u64 = 0,
++            draft_bytes: u64 = 0,
++            kv_heads: u32 = 0,
++            saved: u64 = 0,
++            restored: u64 = 0,
++            mem_available: ?u64 = null,
++            age_ms: ?u64 = null,
++        };
++        pub const Link = struct { posts: u64, done: u64 };
++        ranks: [4]Rank = @splat(.{}),
++        links: [2][4]?Link = @splat(@splat(null)),
++        spill_disabled: bool = false,
++        pair_failed: ?bool = null,
++        pair_broken: ?bool = null,
++        pair_busy_ms: ?u64 = null,
++        pair_stall_ms: ?u64 = null,
++        pair_limit_ms: ?u64 = null,
++    };
+
+     pub const PromptCache = struct {
+         /// The miss reasons' fixed names, in the enum's order: bounded labels, no request value becomes one.
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -64,6 +64,7 @@
+     recall: ?*lanes.recall_store.Store = null, // Recall's record: drafts from earlier requests (lane_host_recall.zig)
+     decoded_rows: bool = false, // the backend prefills Request.decode_spans with decoded rows' arithmetic, cache or not
+     health: ?api.HealthSource = null,
++    tp: ?api.TpSource = null, // immutable once the host starts, only for metrics scrapes
+     fsr: ?@import("engine_status.zig").FsrSource = null, // the backend's SSD-expert cache counts; null: Status.fsr stays null
+     frame_key: ?*const fn (images: []const api.Image) u32 = null, // a family's image frame (0: text's), in the cache key
+     memory: ?api.MemorySource = null, // the backend's memory counts; null: Engine.memory reports none
+@@ -171,6 +172,7 @@
+         .submit = submitFn,
+         .cancel = cancelFn,
+         .status = status.read,
++        .observe_tp = status.observeTp,
+         .memory = memoryFn,
+         .keepalive = keepaliveFn,
+         .learn = learn.submit,
+--- a/zig/src/core/lane_host_health_test.zig
++++ b/zig/src/core/lane_host_health_test.zig
+@@ -47,3 +47,51 @@
+     try std.testing.expectEqual(@as(usize, 0), host.queued.items.len);
+     try std.testing.expectEqual(@as(usize, 0), host.admitted.items.len);
+ }
++
++test "prefill service: only metrics observe TP, rejecting failed, stale or absent samples" {
++    const t = std.testing;
++    const Probe = struct {
++        reads: usize = 0,
++        ok: bool = true,
++
++        fn observe(ctx: *anyopaque, out: *api.Status.Tp) bool {
++            const p: *@This() = @ptrCast(@alignCast(ctx));
++            p.reads += 1;
++            out.ranks[2] = .{ .kv_bytes = 8192, .snapshot_bytes = 128, .draft_bytes = 64, .kv_heads = 2, .saved = 4, .restored = 3, .mem_available = 1024, .age_ms = 12 };
++            out.links[1][3] = .{ .posts = 11, .done = 10 };
++            out.spill_disabled = true; // the host, not an observer, owns this proof
++            return p.ok;
++        }
++    };
++    var cfg = try lanes.Config.init(t.allocator, .{}, 1, 0);
++    defer cfg.deinit(t.allocator);
++    var target: lanes.fake.Fake = .{ .gpa = t.allocator };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(t.allocator, &cfg, target.backend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(t.allocator, t.io, &core, .{ .lanes = 2 });
++    const engine = host.engine();
++    var status: api.Status = .{};
++    var probe: Probe = .{};
++    engine.statusForMetrics(&status, &.{});
++    try t.expect(status.tp == null);
++    host.tp = .{ .ctx = &probe, .read = Probe.observe };
++    engine.status(&status, &.{});
++    try t.expect(status.tp == null and probe.reads == 0);
++    engine.statusForMetrics(&status, &.{});
++    const first = status.tp.?;
++    try t.expect(probe.reads == 1 and !first.spill_disabled);
++    try t.expect(first.ranks[2].kv_bytes == 8192 and first.ranks[2].age_ms.? == 12 and first.ranks[2].draft_bytes == 64);
++    try t.expect(first.ranks[0].age_ms == null and first.ranks[0].mem_available == null);
++    try t.expect(first.links[1][3].?.done == 10 and first.links[0][1] == null);
++    try t.expect(first.pair_failed == null and first.pair_broken == null and first.pair_busy_ms == null and first.pair_stall_ms == null and first.pair_limit_ms == null);
++    engine.status(&status, &.{});
++    try t.expect(status.tp == null and probe.reads == 1);
++    probe.ok = false;
++    engine.statusForMetrics(&status, &.{});
++    try t.expect(status.tp == null and status.healthy and probe.reads == 2);
++    host.stale.store(true, .release);
++    engine.statusForMetrics(&status, &.{});
++    try t.expect(status.tp == null and !status.healthy and probe.reads == 2);
++}
+--- a/zig/src/core/lane_host_status.zig
++++ b/zig/src/core/lane_host_status.zig
+@@ -7,6 +7,16 @@
+ /// Tokens a round landed, and when.
+ pub const Mark = struct { at: i96, tokens: u64 };
+ const window_ns: i96 = 2 * std.time.ns_per_s;
++
++/// Called outside the seqlock retry loop. The metrics route owns the
++/// lifetime guard and the observer owns synchronization of its rank data.
++pub fn observeTp(ctx: *anyopaque, out: *api.Status.Tp) bool {
++    const h: *LaneHost = @ptrCast(@alignCast(ctx));
++    const source = h.tp orelse return false;
++    if (!source.read(source.ctx, out)) return false;
++    out.spill_disabled = source.spill_disabled;
++    return !h.closing.load(.acquire) and !h.stale.load(.acquire);
++}
+
+ /// Engine.status: the counts, copied from the engine thread's published snapshot without the host's lock (issue 3200).
+ pub fn read(ctx: *anyopaque, out: *api.Status, stream_tokens: []u32) void {
+--- a/zig/src/fabric/tp/roce_multi_fake.zig
++++ b/zig/src/fabric/tp/roce_multi_fake.zig
+@@ -17,6 +17,8 @@
+     qp: [8][2][8]abi.Qp = undefined,
+     mr: [8][2]abi.Mr = undefined,
+     queue: [8][2][cap]?Entry = @splat(@splat(@splat(null))),
++    /// Immediate mesh DMA can omit a CQE. Its bytes retire with the next signaled flag on this QP.
++    unreported: [8][2][8]u32 = @splat(@splat(@splat(0))),
+     /// Deferred DMA reads the registered source at completion, exposing premature reuse to the byte checker.
+     deferred: bool = false,
+     omit_payload: bool = false,
+@@ -127,8 +129,9 @@
+                 return 1;
+             }
+             if (flag) {
++                const silent = !f.deferred and !f.wires[src].relay and wr.next == null and wr.send_flags == abi.send_inline;
+                 if (sg.length != 4 or (wr.next != null and !f.wires[src].relay) or
+-                    wr.send_flags != (abi.send_inline | (if (wr.next == null) abi.send_signaled else @as(u32, 0))))
++                    (!silent and wr.send_flags != (abi.send_inline | (if (wr.next == null) abi.send_signaled else @as(u32, 0)))))
+                 {
+                     f.bad += 1;
+                     return 1;
+@@ -137,6 +140,13 @@
+                 if (nw >= writes.len) return 1;
+                 writes[nw] = .{ .from = 0, .to = remote, .len = 4, .inline_value = value.* +% @as(u32, @intFromBool(f.skew_at == remote)) };
+                 nw += 1;
++                if (silent) {
++                    f.apply(.{ .id = wr.wr_id, .bytes = bytes, .order = f.order, .writes = writes });
++                    f.unreported[src][h][dst] += bytes;
++                    f.flight += bytes;
++                    f.peak = @max(f.peak, f.flight);
++                    return 0;
++                }
+             } else {
+                 const from = @intFromPtr(f.regions[src].ptr);
+                 if (sg.addr < from + f.layout.send or sg.addr + sg.length > from + (if (f.wires[src].relay) f.layout.len else f.layout.recv) or sg.lkey != 100 + 2 * src + h) {
+@@ -150,7 +160,8 @@
+             }
+             if (wr.send_flags & abi.send_signaled != 0) {
+                 for (&f.queue[src][h]) |*q| if (q.* == null) {
+-                    const entry: Entry = .{ .id = wr.wr_id, .bytes = bytes, .order = f.order, .writes = writes };
++                    const entry: Entry = .{ .id = wr.wr_id, .bytes = bytes + f.unreported[src][h][dst], .order = f.order, .writes = writes };
++                    f.unreported[src][h][dst] = 0;
+                     if (!f.deferred) f.apply(entry);
+                     q.* = entry;
+                     f.order += 1;
+--- a/zig/src/fabric/tp/roce_multi_verbs.zig
++++ b/zig/src/fabric/tp/roce_multi_verbs.zig
+@@ -22,6 +22,11 @@
+ const send_depth = 256;
+ /// Signalled requests held per HCA across every peer's queue pair (a quarter of each peer's depth).
+ const ring_len = send_depth / 4;
++/// Local bookkeeping only. Relay entries are always signaled and store the plain byte count.
++const unsignaled_bit: u32 = 1 << 31;
++comptime {
++    std.debug.assert(guard.max_slot < unsignaled_bit);
++}
+ const link_ethernet = 2;
+ const record_magic: u32 = 0x5446_5244 + 5; // "TFRD", bumped for each change of this record's layout
+
+@@ -69,6 +74,34 @@
+     zc_rkey: [max_hcas]u32 = @splat(0),
+ };
+
++pub const PeerProgress = struct { posts: u64, done: u64 };
++
++/// One live proxy writer, concurrent read-only samples. Teardown is excluded.
++/// Never feed telemetry back into the transport's admission or completion logic.
++const MeshProgress = struct {
++    posts: std.atomic.Value(u64) = .init(0),
++    done: std.atomic.Value(u64) = .init(0),
++
++    inline fn posted(q: *MeshProgress) void {
++        q.posts.store(q.posts.load(.monotonic) +% 1, .release);
++    }
++
++    inline fn completed(q: *MeshProgress) void {
++        q.done.store(q.done.load(.monotonic) +% 1, .release);
++    }
++
++    fn sample(q: *const MeshProgress) ?PeerProgress {
++        for (0..3) |_| {
++            const done = q.done.load(.acquire);
++            const posts = q.posts.load(.acquire);
++            if (done != q.done.load(.acquire)) continue;
++            if (posts < done or posts - done > ring_len) return null;
++            return .{ .posts = posts, .done = done };
++        }
++        return null;
++    }
++};
++
+ const Hca = struct {
+     ctx: *abi.Context,
+     pd: *abi.Pd,
+@@ -81,10 +114,10 @@
+     gid: [16]u8,
+     mtu: u32,
+     lid: u16,
+-    /// Signalled requests not yet reaped, a peer's queue pair.
++    /// Stripe entries not yet retired (including unsignaled entries), a peer's queue pair.
+     outstanding: [max_peers]u32 = @splat(0),
+     unsignaled: [max_peers]u8 = @splat(0),
+-    /// Each reaped request's stripe bytes, oldest at `head` (completions arrive in order, every queue pair's).
++    /// Stripe bytes plus unsignaled_bit, oldest at head. CQEs arrive in RC QP order.
+     ring: [max_peers][ring_len]u32 = undefined,
+     sequences: [max_peers][ring_len]u32 = undefined,
+     head: [max_peers]u32 = @splat(0),
+@@ -93,6 +126,7 @@
+     /// Posts made and their completions reaped (the proxy writes them, others read): equal = nothing in flight.
+     posts: std.atomic.Value(u64) = .init(0),
+     done: std.atomic.Value(u64) = .init(0),
++    mesh_progress: [max_peers]MeshProgress = @splat(.{}),
+ };
+
+ /// Parses `name[:gid],name[:gid]` (TF_TP_ROCE_HCA).
+@@ -182,6 +216,7 @@
+ }
+
+ pub const VerbsWire = struct {
++    pub const progress_limit_ns = inflight_wait_ns;
+     v: Verbs,
+     hcas: [max_hcas]Hca = undefined,
+     n_hca: u32 = 0,
+@@ -399,6 +434,34 @@
+         return true;
+     }
+
++    /// Mesh only, from connect until the proxy stops. Caller excludes ring AR (which
++    /// bypasses postEx). Rail is a local physical HCA, not a stripe index.
++    /// Counts successful signaled posts and successful CQEs. Selective
++    /// signaling means equality cannot certify that all payloads have drained.
++    pub fn peerProgress(w: *const VerbsWire, rail: usize, peer: usize) ?PeerProgress {
++        if (w.relay or rail >= w.n_hca or peer >= w.layout.world or peer == w.me) return null;
++        if (w.stripes == 0 or w.peer_region[peer] == 0 or w.hcas[rail].qp[peer] == null) return null;
++        for (w.via[peer][0..w.stripes]) |hi| {
++            if (hi == rail) return w.hcas[rail].mesh_progress[peer].sample();
++        }
++        return null;
++    }
++
++    /// All configured QPs or no measurements. A missing rail cannot be
++    /// subtracted from the last scrape's peer counter.
++    pub fn tp4Snapshot(w: *const VerbsWire) ?[2][4]?PeerProgress {
++        if (w.layout.world != 4 or w.me != 0 or w.relay or w.stripes == 0 or
++            w.stripes > w.n_hca or w.n_hca > 2) return null;
++        var sample: [2][4]?PeerProgress = @splat(@splat(null));
++        for (1..4) |peer| {
++            for (w.via[peer][0..w.stripes]) |rail| {
++                if (rail >= w.n_hca or sample[rail][peer] != null) return null;
++                sample[rail][peer] = w.peerProgress(rail, peer) orelse return null;
++            }
++        }
++        return sample;
++    }
++
+     /// Each QP's state as its device reports it (ibv_query_qp), then what `quiesce` reaped and what is still posted.
+     pub fn report(w: *const VerbsWire, buf: []u8) []const u8 {
+         const names = [_][]const u8{ "RESET", "INIT", "RTR", "RTS", "SQD", "SQE", "ERR" };
+@@ -593,7 +656,7 @@
+                 const first: *abi.SendWr = if (s.len > 0) &data_wr else &flag_wr;
+                 if (h.ctx.ops.post_send(h.qp[p].?, first, &bad) != 0) return error.PostFailed;
+                 const at = (h.head[p] + h.outstanding[p]) % ring_len;
+-                h.ring[p][at] = s.len;
++                h.ring[p][at] = s.len | (if (force_sig) @as(u32, 0) else unsignaled_bit);
+                 h.sequences[p][at] = seq;
+                 h.outstanding[p] += 1;
+                 h.inflight += s.len;
+@@ -601,6 +664,7 @@
+                 if (force_sig) {
+                     h.unsignaled[p] = 0;
+                     added[hi] += 1;
++                    h.mesh_progress[p].posted();
+                 } else {
+                     h.unsignaled[p] += 1;
+                 }
+@@ -615,6 +679,26 @@
+
+     pub fn segment(w: *VerbsWire, s: @import("roce_relay.zig").Segment) !void {
+         try @import("roce_relay_post.zig").segment(w, s);
++    }
++
++    /// A CQE must refer to the first signaled flag on this RC QP. Check and
++    /// sum its run once, committing only on an exact match, even across wrap.
++    fn retire(h: *Hca, p: usize, seq: u32) !u32 {
++        var bytes: u64 = 0;
++        var n: u32 = 0;
++        while (n < h.outstanding[p]) {
++            const at = (h.head[p] + n) % ring_len;
++            const entry = h.ring[p][at];
++            bytes += entry & ~unsignaled_bit;
++            n += 1;
++            if (entry & unsignaled_bit != 0) continue;
++            if (h.sequences[p][at] != seq) break;
++            h.head[p] = (at + 1) % ring_len;
++            h.outstanding[p] -= n;
++            h.inflight -= bytes;
++            return n;
++        }
++        return error.Completion;
+     }
+
+     fn reapHca(w: *VerbsWire, h: *Hca) !void {
+@@ -629,22 +713,9 @@
+                 log.err("tp roce: RDMA write of seq {d} to rank {d} failed: {s} (vendor 0x{x})", .{ c_seq, p, w.v.statusText(c.status), c.vendor_err });
+                 return error.Completion;
+             }
+-            if (p >= w.layout.world or p == w.me or h.outstanding[p] == 0) return error.Completion;
+-            // Pop all in-order entries on this RC QP up to and including signaled c_seq!
+-            var matched = false;
+-            while (h.outstanding[p] > 0) {
+-                const at = h.head[p];
+-                const e_seq = h.sequences[p][at];
+-                h.inflight -= h.ring[p][at];
+-                h.head[p] = (at + 1) % ring_len;
+-                h.outstanding[p] -= 1;
+-                w.completed += 1;
+-                if (e_seq == c_seq) {
+-                    matched = true;
+-                    break;
+-                }
+-            }
+-            if (!matched) return error.Completion;
++            if (p >= w.layout.world or p == w.me) return error.Completion;
++            w.completed += try retire(h, p, c_seq);
++            if (!w.relay) h.mesh_progress[p].completed();
+         }
+         if (un > 0) h.done.store(h.done.load(.monotonic) + un, .release);
+     }
+@@ -683,6 +754,10 @@
+         }
+     }
+ };
++
++test {
++    _ = @import("roce_peer_progress_test.zig");
++}
+
+ test "HCA lists parse and subnets pair the functions" {
+     var specs: [max_hcas]HcaSpec = undefined;
+--- a/zig/src/fabric/tp/roce_multi_wire_test.zig
++++ b/zig/src/fabric/tp/roce_multi_wire_test.zig
+@@ -5,6 +5,7 @@
+ const guard = @import("roce_multi_guard.zig");
+ const Roce = @import("roce_multi.zig").Roce;
+ const Record = @import("roce_multi_verbs.zig").Record;
++const max_inflight = @import("roce_multi_verbs.zig").max_inflight;
+
+ fn check(f: *Fabric, seq: u32, n: usize) !void {
+     const slot = seq & 1;
+@@ -24,6 +25,7 @@
+         var f: Fabric = undefined;
+         try f.init(world, nh, 4096);
+         defer f.deinit();
++        for (f.wires[0..world]) |*w| w.sig_interval = 1; // drain every sequence
+         for (1..18) |s| {
+             const seq: u32 = @intCast(s);
+             const n: u32 = ([_]u32{ 16, 48, 128, 1024, 4096 })[s % 5];
+@@ -47,15 +49,20 @@
+     try f.init(3, 1, 1 << 20);
+     defer f.deinit();
+     var w = &f.wires[0];
++    w.sig_interval = 1;
+     try w.post(1, 1, 1 << 20);
+     try w.post(0, 2, 16);
+     // Peer two has two queued completions. The second is tiny, while the global oldest is peer one's large stripe.
++    try w.reap();
++    try t.expectEqual(@as(u64, 1 << 20), f.last_bytes);
++    try t.expectEqual(f.flight, w.inflight());
+     try w.reap();
+     try t.expectEqual(@as(u64, 16), f.last_bytes);
+     try t.expectEqual(f.flight, w.inflight());
+     try f.drain(0);
+     try t.expectEqual(@as(u64, 0), w.inflight());
+-    try t.expect(f.peak <= 2 << 20);
++    try t.expectEqual(2 * ((1 << 20) + 16), f.peak);
++    try t.expect(f.peak <= max_inflight);
+ }
+
+ test "multirank verbs: strict cap across every peer, unequal stripe sizes and many queue wraps" {
+@@ -63,16 +70,25 @@
+         var f: Fabric = undefined;
+         try f.init(world, nh, 1 << 20);
+         defer f.deinit();
++        f.wires[0].sig_interval = 1;
++        // Fill the production byte cap exactly before forcing backpressure.
++        const fill = max_inflight / (guard.max_write * (world - 1));
++        for (0..fill) |i| {
++            const seq: u32 = @intCast(i + 1);
++            try f.wires[0].post(seq & 1, seq, guard.max_write);
++        }
++        try t.expectEqual(max_inflight, f.flight);
++        try t.expectEqual(f.flight, f.wires[0].inflight());
+         for (0..200) |i| {
+-            const seq: u32 = @intCast(i + 1);
++            const seq: u32 = @intCast(fill + i + 1);
+             const n: u32 = ([_]u32{ 1 << 20, 16, (1 << 20) - 16, 48 })[i % 4];
+             try f.wires[0].post(seq & 1, seq, n);
+             try t.expectEqual(f.flight, f.wires[0].inflight());
+-            try t.expect(f.flight <= 2 << 20);
++            try t.expect(f.flight <= max_inflight);
+         }
+         try f.drain(0);
+         try t.expectEqual(@as(u64, 0), f.flight);
+-        try t.expect(f.peak <= 2 << 20);
++        try t.expectEqual(max_inflight, f.peak);
+     };
+ }
+
+@@ -168,6 +184,7 @@
+     try f.init(3, 2, 4096);
+     defer f.deinit();
+     f.ring();
++    for (f.wires[0..3]) |*w| w.sig_interval = 1;
+     var recs: [3]Record = undefined;
+     records(&f, &recs);
+     for (0..3) |r| try f.wires[r].connect(&recs);
+--- /dev/null
++++ b/zig/src/fabric/tp/roce_peer_progress_test.zig
+@@ -0,0 +1,205 @@
++//! CPU-only mesh telemetry checks. Exercise real postEx/reap against the fake shared CQ.
++const std = @import("std");
++const t = std.testing;
++const abi = @import("verbs").abi;
++const Fabric = @import("roce_multi_fake.zig").Fabric;
++const VerbsWire = @import("roce_multi_verbs.zig").VerbsWire;
++
++fn check(w: *const VerbsWire, rail: usize, peer: usize, posts: u64, done: u64) !void {
++    const sample = w.peerProgress(rail, peer) orelse return error.NoSample;
++    try t.expectEqual(posts, sample.posts);
++    try t.expectEqual(done, sample.done);
++}
++
++test "peer progress: connected physical rail only, even when a stripe uses another HCA" {
++    var f: Fabric = undefined;
++    try f.init(4, 2, 4096);
++    defer f.deinit();
++    const w = &f.wires[0];
++    try t.expect(w.peerProgress(0, 0) == null);
++    try t.expect(w.peerProgress(2, 1) == null);
++    try t.expect(w.peerProgress(0, 4) == null);
++    w.stripes = 0;
++    try t.expect(w.peerProgress(0, 1) == null);
++    w.stripes = 1;
++    w.via[1][0] = 1;
++    w.peer_rkey[1][0] = w.peer_rkey[1][1];
++    try t.expect(w.peerProgress(0, 1) == null);
++    try t.expect(w.peerProgress(1, 2) == null);
++    try check(w, 1, 1, 0, 0);
++    try w.post(1, 1, 1024);
++    try check(w, 1, 1, 1, 0);
++    try check(w, 0, 2, 1, 0);
++    try f.drain(0);
++    try check(w, 1, 1, 1, 1);
++    w.hcas[1].qp[1] = null;
++    try t.expect(w.peerProgress(1, 1) == null);
++    w.relay = true;
++    try t.expect(w.peerProgress(0, 2) == null);
++}
++
++test "peer progress: one CQ success per signaled flag, not per reclaimed entry" {
++    var f: Fabric = undefined;
++    try f.init(4, 2, 4096);
++    defer f.deinit();
++    const w = &f.wires[0];
++    try t.expectEqual(4, w.sig_interval);
++    for (1..6) |s| {
++        const seq: u32 = @intCast(s);
++        try w.post(seq & 1, seq, 1024);
++        try t.expectEqual(f.flight, w.inflight());
++        try t.expectEqual(@as(u64, if (s == 5) 12 else 6), f.order);
++    }
++    try w.reap(); // Fabric dequeues rank 3 first on both rails.
++    for (0..2) |h| {
++        try check(w, h, 3, 2, 1);
++        try check(w, h, 2, 2, 0);
++        try check(w, h, 1, 2, 0);
++        try t.expectEqual(6, w.hcas[h].posts.load(.acquire));
++        try t.expectEqual(1, w.hcas[h].done.load(.acquire));
++    }
++    try f.drain(0);
++    try t.expectEqual(30, w.completed);
++    try t.expectEqual(0, f.flight);
++    w.sig_interval = 1;
++    try w.postEx(0, 6, 1024, true, true);
++    for (1..4) |p| {
++        try check(w, 0, p, 3, 2);
++        try check(w, 1, p, 2, 2);
++    }
++    try f.drain(0);
++    try check(w, 0, 1, 3, 3);
++}
++
++test "peer progress: default selective batches span queue wraps and account for flag-only stripes" {
++    var f: Fabric = undefined;
++    try f.init(4, 2, 4096);
++    defer f.deinit();
++    const w = &f.wires[0];
++    for (1..258) |s| {
++        const seq: u32 = @intCast(s);
++        const len: u32 = if (seq % 3 == 0) 48 else 16;
++        @memset(f.regions[0][f.layout.sendAt(seq & 1)..][0..len], @truncate(seq));
++        try w.post(seq & 1, seq, len);
++        try f.drain(0);
++        const signals = 1 + (s - 1) / 4;
++        for (1..4) |p| {
++            try check(w, 0, p, signals, signals);
++            try check(w, 1, p, signals, signals);
++            const recv = f.regions[p][f.layout.recvAt(0, seq & 1)..][0..len];
++            try t.expect(std.mem.allEqual(u8, recv, @truncate(seq)));
++        }
++        try t.expectEqual(f.flight, w.inflight());
++        try t.expectEqual(6 * (1 + (signals - 1) * 4), w.completed);
++    }
++    try t.expectEqual(0, w.inflight());
++    try t.expectEqual(0, f.bad);
++}
++
++test "peer progress: reject an unsignaled seq or skipped CQ without losing the queue" {
++    for ([_]bool{ false, true }) |skip_first| {
++        var f: Fabric = undefined;
++        try f.init(4, 1, 4096);
++        defer f.deinit();
++        const w = &f.wires[0];
++        for (1..6) |s| {
++            const seq: u32 = @intCast(s);
++            try w.post(seq & 1, seq, 256);
++        }
++        if (skip_first) {
++            // Same QP, seq 5 is signaled but seq 1 must be completed first.
++            f.queue[0][0][2].?.id = (@as(u64, 3) << 32) | 5;
++        } else {
++            try w.reap(); // rank 3 seq 1
++            f.bad_completion = true; // rank 3 seq 5 becomes unsignaled seq 4
++        }
++        const h = &w.hcas[0];
++        const bytes = h.inflight;
++        const head = h.head[3];
++        const pending = h.outstanding[3];
++        const reclaimed = w.completed;
++        try t.expectError(error.Completion, w.reap());
++        try t.expectEqual(bytes, h.inflight);
++        try t.expectEqual(head, h.head[3]);
++        try t.expectEqual(pending, h.outstanding[3]);
++        try t.expectEqual(reclaimed, w.completed);
++        try t.expectEqual(reclaimed, h.done.load(.acquire));
++        try check(w, 0, 3, 2, reclaimed);
++    }
++}
++
++test "peer progress: partial post failure counts only accepted flags" {
++    var f: Fabric = undefined;
++    try f.init(4, 1, 4096);
++    defer f.deinit();
++    const w = &f.wires[0];
++    try t.expect(w.peerProgress(1, 1) == null);
++    w.sig_interval = 1;
++    try w.post(1, 1, 256);
++    try f.drain(0);
++    f.lands[0][0][2] = null;
++    try t.expectError(error.PostFailed, w.post(0, 2, 256));
++    try check(w, 0, 1, 2, 1);
++    try check(w, 0, 2, 1, 1);
++    try check(w, 0, 3, 1, 1);
++    try t.expectEqual(3, w.hcas[0].posts.load(.acquire));
++}
++
++fn flushRank3(cq: *abi.Cq, n: c_int, wc: [*]abi.Wc) callconv(.c) c_int {
++    const got = Fabric.active.ctx[1][0].ops.poll_cq(cq, n, wc);
++    if (got > 0 and wc[0].wr_id >> 32 == 3) wc[0].status = 5; // IBV_WC_WR_FLUSH_ERR
++    return got;
++}
++
++fn status(_: c_int) callconv(.c) [*:0]const u8 {
++    return "injected failure";
++}
++
++test "peer progress: a bad sequence or failed completion cannot increment done" {
++    for ([_]bool{ false, true }) |bad_seq| {
++        var f: Fabric = undefined;
++        try f.init(4, 1, 4096);
++        defer f.deinit();
++        const w = &f.wires[0];
++        w.v.api.ibv_wc_status_str = status;
++        f.bad_completion = bad_seq;
++        if (!bad_seq) f.ctx[0][0].ops.poll_cq = flushRank3;
++        try w.post(1, 1, 1024);
++        try t.expectError(error.Completion, w.reap());
++        for (1..4) |p| try check(w, 0, p, 1, 0);
++    }
++}
++
++test "peer progress: teardown is outside the live sampling window" {
++    var f: Fabric = undefined;
++    try f.init(4, 1, 4096);
++    defer f.deinit();
++    const w = &f.wires[0];
++    f.ctx[0][0].ops.poll_cq = flushRank3;
++    try w.post(1, 1, 1024);
++    try t.expect(w.quiesce(std.time.ns_per_s));
++    try t.expectEqual(1, w.flushed);
++    try t.expectEqual(3, w.hcas[0].done.load(.acquire));
++    try check(w, 0, 3, 1, 0);
++    try check(w, 0, 2, 1, 0);
++    try check(w, 0, 1, 1, 0);
++}
++
++test "peer progress: reject a torn frame rather than subtract or omit only one rail" {
++    var f: Fabric = undefined;
++    try f.init(4, 2, 4096);
++    defer f.deinit();
++    const w = &f.wires[0];
++    const q = &w.hcas[1].mesh_progress[3];
++    q.posts.store(80, .release);
++    q.done.store(2, .release);
++    try t.expect(w.peerProgress(1, 3) == null);
++    try t.expect(w.tp4Snapshot() == null);
++    q.done.store(75, .release);
++    const sample = w.tp4Snapshot().?;
++    try t.expectEqual(@as(u64, 75), sample[1][3].?.done);
++    try t.expectEqual(@as(u64, 0), sample[0][3].?.done);
++    try t.expectEqual(@as(u64, 10 * std.time.ns_per_s), VerbsWire.progress_limit_ns);
++    q.done.store(91, .release);
++    try t.expect(w.tp4Snapshot() == null);
++}
+--- a/zig/src/families/ergo/engine.zig
++++ b/zig/src/families/ergo/engine.zig
+@@ -9,6 +9,8 @@
+ const fwd = @import("forward.zig");
+ const dspark = @import("dspark.zig");
+ const snap = @import("local_snapshot.zig");
++const rank_report = @import("rank_report.zig");
++pub const RankReport = rank_report.RankReport;
+
+ pub const Op = enum(i64) {
+     hello = 0x4552474F, // "ERGO"
+@@ -29,7 +31,8 @@
+     q5: bool = true,
+ };
+
+-const hello_version: i64 = 3;
++// v4 adds an allocation receipt before any reverse checkpoint replies.
++const hello_version: i64 = 4;
+
+ pub fn hello(su: Setup) [6]i64 {
+     return .{ @backingInt(Op.hello), hello_version, @intCast(su.context), @intCast(su.slots), @intFromBool(su.snapshots), @intFromBool(su.q5) };
+@@ -57,6 +60,7 @@
+     words: std.ArrayList(i64) = .empty,
+     masked_rows: masked.Rows = .{},
+     checkpoints: ?snap.Bank = null,
++    census: rank_report.Census = .{},
+     nuc_fast_rounds: u64 = 0,
+     nuc_fast_fb_rounds: u64 = 0,
+     nuc_fast_rows: u64 = 0,
+@@ -152,6 +156,27 @@
+         if (e.session) |ss| try ss.plan.send(words);
+     }
+
++    // Followers send once before entering replay. Rank 0 drains all receipts
++    // after cost calibration (forward plans only), before serving requests.
++    pub fn rankCensus(e: *Engine) !void {
++        const ss = e.session orelse return error.NoSession;
++        try e.census.exchange(tp.sock, &ss.plan, .{
++            .heads = @intCast(e.w.view.n_kv_heads),
++            .slots = @intCast(e.model.slots),
++            .context = @intCast(e.context),
++            .physical = @intCast(e.model.context),
++            .layers = @intCast(e.model.kv.len),
++            .q5 = e.model.kv5,
++            .kv_bytes = e.model.kv_bytes,
++            .checkpoint_bytes = if (e.checkpoints) |*bank| bank.layout.bytes() else 0,
++            .draft_bytes = if (e.dr) |dr| dr.kv_bytes else 0,
++        });
++    }
++
++    pub fn rankReports(e: *const Engine) ?[4]RankReport {
++        return e.census.read();
++    }
++
+     const SnapshotIO = struct {
+         e: *Engine,
+         pub fn copy(io: SnapshotIO, dst: u64, src: u64, bytes: usize) !void {
+@@ -164,6 +189,7 @@
+     };
+
+     fn applySnapshot(e: *Engine, words: []const i64) !bool {
++        if (!e.census.ready()) return error.MissingRankCensus;
+         const ss = e.session orelse return error.NoSession;
+         const bank = if (e.checkpoints) |*b| b else return error.BadSnapshot;
+         const cmd = try snap.Command.parse(words, bank.layout, e.context);
+@@ -171,10 +197,11 @@
+             if (ss.cfg.rank != 0) _ = try cmd.agree(tp.sock, &ss.plan, .failed);
+             return err;
+         };
+-        return cmd.agree(tp.sock, &ss.plan, if (ok) .ok else .stale);
++        return cmd.agreeObserved(tp.sock, &ss.plan, if (ok) .ok else .stale, &e.census.receipts);
+     }
+
+     pub fn snapshot(e: *Engine, action: snap.Action, key: snap.Key) !bool {
++        if (!e.census.ready()) return error.MissingRankCensus;
+         const ss = e.session orelse return error.NoSession;
+         const bank = if (e.checkpoints) |*b| b else return error.BadSnapshot;
+         if (ss.cfg.rank != 0 or ss.cfg.world != 4) return error.BadSnapshot;
+--- a/zig/src/families/ergo/local_snapshot.zig
++++ b/zig/src/families/ergo/local_snapshot.zig
+@@ -82,6 +82,20 @@
+ };
+
+ pub const Verdict = enum(i64) { failed = -1, stale = 0, ok = 1 };
++
++/// A local copy finishes before this rank votes. A stale peer can invalidate
++/// the group's restore without undoing other ranks' successful local copies.
++pub const Receipts = struct {
++    const Counter = std.atomic.Value(u64);
++    saved: [4]Counter = @splat(.init(0)),
++    restored: [4]Counter = @splat(.init(0)),
++
++    fn record(r: *Receipts, action: Action, rank: usize) void {
++        const counts = if (action == .save) &r.saved else &r.restored;
++        _ = counts[rank].fetchAdd(1, .monotonic);
++    }
++};
++
+ pub const opcode = 8;
+ pub const Command = struct {
+     key: Key,
+@@ -102,6 +116,10 @@
+     // Reverse receipts are fixed-size, and only sent for this ordered op. Rank 0
+     // must consume all three before another plan can use the slot.
+     pub fn agree(cmd: Command, comptime Socket: type, link: anytype, local: Verdict) !bool {
++        return cmd.agreeObserved(Socket, link, local, null);
++    }
++
++    pub fn agreeObserved(cmd: Command, comptime Socket: type, link: anytype, local: Verdict, receipts: ?*Receipts) !bool {
+         if (link.world != 4 or link.rank >= 4) return error.BadSnapshot;
+         const ticket = cmd.words();
+         const deadline = Socket.nowNs() + 30 * std.time.ns_per_s;
+@@ -111,12 +129,13 @@
+             return local == .ok;
+         }
+         var ready = local == .ok;
+-        for (link.fds[1..4]) |fd| {
++        if (local == .ok) if (receipts) |r| r.record(cmd.action, 0);
++        for (link.fds[1..4], 1..) |fd, rank| {
+             var raw: [7]i64 = undefined;
+             try Socket.recvExact(fd, std.mem.asBytes(&raw), deadline);
+             if (!std.mem.eql(i64, raw[0..6], &ticket)) return error.SnapshotDesync;
+             switch (raw[6]) {
+-                1 => {},
++                1 => if (receipts) |r| r.record(cmd.action, rank),
+                 0 => ready = false,
+                 else => return error.SnapshotPeerFailed,
+             }
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -2202,6 +2202,7 @@
+     e: *Engine,
+     l: Lanes,
+     session: ?*tp.Session,
++    progress: @import("tp_progress.zig").Monitor = .{},
+ };
+
+ fn envGet(name: []const u8) ?[]const u8 {
+@@ -2368,6 +2369,8 @@
+     } else {
+         own.l.initFallbackCosts();
+     }
++    // Complete the startup-only reverse frame before any snapshot receipt.
++    try e.rankCensus();
+
+     return .{
+         .backend = own.l.backend(),
+@@ -2384,6 +2387,51 @@
+     };
+ }
+
++/// Only the resident host's metrics reader calls here. No device work, proxy
++/// internals, plan sends, socket reads or unsynchronised lane state.
++pub fn tpObserve(p: *anyopaque, out: anytype) bool {
++    const own: *Owned = @ptrCast(@alignCast(p));
++    const ss = own.session orelse return false;
++    if (ss.cfg.world != 4 or ss.cfg.rank != 0 or own.l.failed.load(.acquire)) return false;
++    const reports = own.e.rankReports() orelse return false;
++    const progress = @import("tp_progress.zig");
++    for (&out.ranks, reports) |*r, x| r.* = .{
++        .kv_heads = x.heads,
++        .kv_bytes = x.kv_bytes,
++        .snapshot_bytes = x.checkpoint_bytes,
++        .draft_bytes = x.draft_bytes,
++        .saved = x.saved,
++        .restored = x.restored,
++    };
++    const local = tp.fate.memAvailable();
++    if (local > 0) out.ranks[0].mem_available = local;
++    if (ss.fate) |*f| {
++        if (f.closing.load(.acquire)) return false;
++        for (1..4) |i| {
++            const m = f.peerMem(@intCast(i)) orelse continue;
++            out.ranks[i].age_ms = m.age_ns / std.time.ns_per_ms;
++            out.ranks[i].mem_available = progress.fresh(m.bytes, m.age_ns, f.report_ns);
++        }
++    }
++    const rm = ss.roce_multi orelse return true;
++    if (rm.relay or rm.ring.enabled or rm.wire != .verbs) return true;
++    const verbs = &rm.wire.verbs;
++    const start = tp.sock.nowNs();
++    const sample = verbs.tp4Snapshot();
++    out.pair_failed = rm.failed();
++    out.pair_broken = rm.aborted.load(.acquire) or ss.nccl.aborted.load(.acquire) or
++        (if (ss.fate) |*f| f.dead.load(.acquire) else false);
++    const links = sample orelse return true;
++    for (links, &out.links) |rail, *row| {
++        for (rail, row) |link, *dst| {
++            const q = link orelse continue;
++            dst.* = .{ .posts = q.posts, .done = q.done };
++        }
++    }
++    own.progress.observe(out, start, tp.sock.nowNs(), @TypeOf(verbs.*).progress_limit_ns);
++    return true;
++}
++
+ pub fn healthy(p: *anyopaque) bool {
+     const own: *Owned = @ptrCast(@alignCast(p));
+     return !own.l.failed.load(.acquire);
+--- /dev/null
++++ b/zig/src/families/ergo/rank_report.zig
+@@ -0,0 +1,106 @@
++//! One startup-only, follower-to-leader receipt. Uses the same little-endian
++//! TCP sockets as the plan link, before any ordered snapshot acknowledgments.
++const std = @import("std");
++const snap = @import("local_snapshot.zig");
++
++pub const RankReport = struct {
++    heads: u32,
++    kv_bytes: u64,
++    checkpoint_bytes: u64,
++    draft_bytes: u64,
++    saved: u64 = 0,
++    restored: u64 = 0,
++};
++
++pub const Allocation = struct {
++    heads: u32,
++    slots: u32,
++    context: u32,
++    physical: u32,
++    layers: u32,
++    q5: bool,
++    kv_bytes: u64,
++    checkpoint_bytes: u64,
++    draft_bytes: u64,
++
++    fn valid(a: Allocation) bool {
++        return a.heads > 0 and a.slots > 0 and a.slots <= 32 and a.layers > 0 and
++            a.context > 0 and a.physical >= a.context and a.kv_bytes != 0 and
++            (a.checkpoint_bytes == 0 or a.draft_bytes == 0);
++    }
++};
++
++// Integer fields only. No padding or invalid bit patterns in a received frame.
++const Frame = extern struct {
++    magic: u32 = 0x45524b56,
++    version: u32 = 1,
++    rank: u32,
++    world: u32 = 4,
++    heads: u32,
++    slots: u32,
++    context: u32,
++    physical: u32,
++    layers: u32,
++    q5: u32,
++    kv_bytes: u64,
++    checkpoint_bytes: u64,
++    draft_bytes: u64,
++
++    fn init(rank: u32, a: Allocation) Frame {
++        return .{ .rank = rank, .heads = a.heads, .slots = a.slots, .context = a.context, .physical = a.physical, .layers = a.layers, .q5 = @intFromBool(a.q5), .kv_bytes = a.kv_bytes, .checkpoint_bytes = a.checkpoint_bytes, .draft_bytes = a.draft_bytes };
++    }
++
++    fn report(f: Frame) RankReport {
++        return .{ .heads = f.heads, .kv_bytes = f.kv_bytes, .checkpoint_bytes = f.checkpoint_bytes, .draft_bytes = f.draft_bytes };
++    }
++};
++
++comptime {
++    std.debug.assert(@sizeOf(Frame) == 64);
++}
++
++pub const Census = struct {
++    state: enum { fresh, started, done } = .fresh,
++    reports: ?[4]RankReport = null,
++    receipts: snap.Receipts = .{},
++
++    pub fn exchange(c: *Census, comptime Socket: type, link: anytype, local: Allocation) !void {
++        // Consuming even a partial frame makes this stream unsafe to retry.
++        if (c.state != .fresh) return error.RepeatedRankCensus;
++        c.state = .started;
++        if (link.world != 4 or link.rank >= 4 or !local.valid()) return error.BadRankReport;
++        const mine = Frame.init(link.rank, local);
++        const deadline = Socket.nowNs() + 30 * std.time.ns_per_s;
++        if (link.rank != 0) {
++            try Socket.sendBefore(link.fds[0], std.mem.asBytes(&mine), deadline);
++        } else {
++            var all: [4]RankReport = undefined;
++            all[0] = mine.report();
++            for (link.fds[1..4], 1..) |fd, i| {
++                var peer: Frame = undefined;
++                try Socket.recvExact(fd, std.mem.asBytes(&peer), deadline);
++                // Ergo partitions heads equally. Compare each socket's own
++                // report with the agreed layout before publishing any rank.
++                if (!std.meta.eql(peer, Frame.init(@intCast(i), local))) return error.InconsistentRankReport;
++                all[i] = peer.report();
++            }
++            c.reports = all;
++        }
++        c.state = .done;
++    }
++
++    pub fn ready(c: *const Census) bool {
++        return c.state == .done;
++    }
++
++    pub fn read(c: *const Census) ?[4]RankReport {
++        // Startup finishes before publication. Only the receipt counters can
++        // change while HTTP threads read this immutable allocation census.
++        var out = c.reports orelse return null;
++        for (&out, 0..) |*r, rank| {
++            r.saved = c.receipts.saved[rank].load(.monotonic);
++            r.restored = c.receipts.restored[rank].load(.monotonic);
++        }
++        return out;
++    }
++};
+--- /dev/null
++++ b/zig/src/families/ergo/rank_report_test.zig
+@@ -0,0 +1,208 @@
++const std = @import("std");
++const t = std.testing;
++const rr = @import("rank_report.zig");
++const snap = @import("local_snapshot.zig");
++
++const fp8 = rr.Allocation{
++    .heads = 2,
++    .slots = 2,
++    .context = 262144,
++    .physical = 262208,
++    .layers = 64,
++    .q5 = false,
++    .kv_bytes = 4663836672,
++    .checkpoint_bytes = 26002944,
++    .draft_bytes = 0,
++};
++const Link = struct {
++    rank: u32 = 0,
++    world: u32 = 4,
++    fds: [4]*Pipe,
++};
++
++// The reverse direction already carries 56-byte snapshot receipts. Track the
++// byte boundaries so a short or extra startup read cannot consume a receipt.
++const Pipe = struct {
++    data: [120]u8 = undefined,
++    end: usize = 0,
++    pos: usize = 0,
++    timeout: bool = false,
++    pub fn nowNs() u64 {
++        return 100;
++    }
++    pub fn sendBefore(fd: *Pipe, bytes: []const u8, deadline: u64) !void {
++        try t.expectEqual(100 + 30 * std.time.ns_per_s, deadline);
++        if (fd.timeout) return error.Timeout;
++        @memcpy(fd.data[fd.end..][0..bytes.len], bytes);
++        fd.end += bytes.len;
++    }
++    pub fn recvExact(fd: *Pipe, bytes: []u8, deadline: u64) !void {
++        try t.expectEqual(100 + 30 * std.time.ns_per_s, deadline);
++        if (fd.timeout) return error.Timeout;
++        if (bytes.len > fd.end - fd.pos) return error.Closed;
++        @memcpy(bytes, fd.data[fd.pos..][0..bytes.len]);
++        fd.pos += bytes.len;
++    }
++};
++
++fn prepare(pipes: *[4]Pipe, local: rr.Allocation) !Link {
++    for (1..4) |i| {
++        var follower = rr.Census{};
++        var link = Link{ .rank = @intCast(i), .fds = @splat(&pipes[i]) };
++        try follower.exchange(Pipe, &link, local);
++        try t.expect(follower.ready() and follower.read() == null);
++        try t.expectEqual(64, pipes[i].end);
++    }
++    return .{ .fds = .{ &pipes[0], &pipes[1], &pipes[2], &pipes[3] } };
++}
++
++test "startup returns four real rank allocations, exactly one frame per follower" {
++    var pipes: [4]Pipe = @splat(.{});
++    var leader = rr.Census{};
++    try t.expect(!leader.ready() and leader.read() == null);
++    var link = try prepare(&pipes, fp8);
++    try leader.exchange(Pipe, &link, fp8);
++    try t.expect(leader.ready());
++    for (leader.read().?) |r| {
++        try t.expectEqual(2, r.heads);
++        try t.expectEqual(4663836672, r.kv_bytes);
++        try t.expectEqual(26002944, r.checkpoint_bytes);
++        try t.expectEqual(0, r.draft_bytes);
++        try t.expectEqual(0, r.saved);
++        try t.expectEqual(0, r.restored);
++    }
++    for (pipes[1..]) |p| try t.expectEqual(64, p.pos);
++}
++
++test "bad magic, version, identity, incompatible layout or byte counts fail closed" {
++    for (0..64) |i| {
++        var pipes: [4]Pipe = @splat(.{});
++        var leader = rr.Census{};
++        var link = try prepare(&pipes, fp8);
++        pipes[3].data[i] ^= 1;
++        try t.expectError(error.InconsistentRankReport, leader.exchange(Pipe, &link, fp8));
++        try t.expect(!leader.ready() and leader.read() == null);
++    }
++}
++
++test "timeouts, partial reports and duplicate calls never allow stream reuse" {
++    for ([_]bool{ false, true }) |timeout| {
++        var pipes: [4]Pipe = @splat(.{});
++        var leader = rr.Census{};
++        var link = try prepare(&pipes, fp8);
++        pipes[2].end = 63;
++        pipes[2].timeout = timeout;
++        try t.expectError(if (timeout) error.Timeout else error.Closed, leader.exchange(Pipe, &link, fp8));
++        try t.expect(!leader.ready() and leader.read() == null);
++        try t.expectError(error.RepeatedRankCensus, leader.exchange(Pipe, &link, fp8));
++        try t.expectEqual(0, pipes[3].pos);
++    }
++    var p = Pipe{ .timeout = true };
++    var follower = rr.Census{};
++    var link = Link{ .rank = 3, .fds = @splat(&p) };
++    try t.expectError(error.Timeout, follower.exchange(Pipe, &link, fp8));
++    try t.expect(!follower.ready());
++    p.timeout = false;
++    try t.expectError(error.RepeatedRankCensus, follower.exchange(Pipe, &link, fp8));
++    try t.expectEqual(0, p.end);
++}
++
++test "invalid local metadata and wrong topology are rejected before I/O" {
++    var p = Pipe{};
++    for (0..9) |i| {
++        var local = fp8;
++        var link = Link{ .rank = 1, .fds = @splat(&p) };
++        switch (i) {
++            0 => link.world = 3,
++            1 => link.rank = 4,
++            2 => local.kv_bytes = 0,
++            3 => local.physical = 32,
++            4 => local.heads = 0,
++            5 => local.slots = 33,
++            6 => local.context = 0,
++            7 => local.layers = 0,
++            8 => local.draft_bytes = 100,
++            else => unreachable,
++        }
++        var follower = rr.Census{};
++        try t.expectError(error.BadRankReport, follower.exchange(Pipe, &link, local));
++        try t.expect(!follower.ready() and follower.read() == null);
++    }
++    try t.expectEqual(0, p.end);
++}
++
++test "Q5 with a separate draft arena and no checkpoints" {
++    var q5 = fp8;
++    q5.q5 = true;
++    q5.kv_bytes = 3109224448;
++    q5.checkpoint_bytes = 0;
++    q5.draft_bytes = 4096;
++    var pipes: [4]Pipe = @splat(.{});
++    var link = try prepare(&pipes, q5);
++    var leader = rr.Census{};
++    try leader.exchange(Pipe, &link, q5);
++    try t.expectError(error.RepeatedRankCensus, leader.exchange(Pipe, &link, q5));
++    for (leader.read().?) |r| {
++        try t.expectEqual(3109224448, r.kv_bytes);
++        try t.expectEqual(0, r.checkpoint_bytes);
++        try t.expectEqual(4096, r.draft_bytes);
++    }
++}
++
++const save = snap.Command{ .action = .save, .q5 = false, .key = .{ .slot = 1, .end = 9217, .serial = 7 } };
++
++fn reply(pipes: *[4]Pipe, cmd: snap.Command, votes: [3]snap.Verdict) !void {
++    for (votes, 1..) |vote, i| {
++        var link = Link{ .rank = @intCast(i), .fds = @splat(&pipes[i]) };
++        try t.expectEqual(vote == .ok, try cmd.agree(Pipe, &link, vote));
++    }
++}
++
++test "startup consumes precisely its frame; mixed snapshot votes count only local successes" {
++    var pipes: [4]Pipe = @splat(.{});
++    var link = try prepare(&pipes, fp8);
++    try reply(&pipes, save, .{ .ok, .ok, .ok });
++    var c = rr.Census{};
++    try c.exchange(Pipe, &link, fp8);
++    try t.expect(try save.agreeObserved(Pipe, &link, .ok, &c.receipts));
++    for (pipes[1..]) |p| try t.expectEqual(120, p.pos);
++    pipes = @splat(.{});
++    var restore = save;
++    restore.action = .restore;
++    try reply(&pipes, restore, .{ .stale, .ok, .ok });
++    try t.expect(!try restore.agreeObserved(Pipe, &link, .ok, &c.receipts));
++    for (c.read().?, 0..) |r, i| {
++        try t.expectEqual(1, r.saved);
++        try t.expectEqual(@as(u64, if (i == 1) 0 else 1), r.restored);
++    }
++    pipes = @splat(.{});
++    try reply(&pipes, restore, .{ .ok, .ok, .failed });
++    try t.expectError(error.SnapshotPeerFailed, restore.agreeObserved(Pipe, &link, .stale, &c.receipts));
++    const actual = c.read().?;
++    try t.expectEqual(1, actual[0].restored);
++    try t.expectEqual(1, actual[1].restored);
++    try t.expectEqual(2, actual[2].restored);
++    try t.expectEqual(1, actual[3].restored);
++}
++
++test "a mismatched snapshot receipt never counts; a failed local transfer cannot count" {
++    var pipes: [4]Pipe = @splat(.{});
++    var link = try prepare(&pipes, fp8);
++    var c = rr.Census{};
++    try c.exchange(Pipe, &link, fp8);
++    pipes = @splat(.{});
++    try reply(&pipes, save, .{ .ok, .ok, .ok });
++    pipes[1].data[24] ^= 1;
++    try t.expectError(error.SnapshotDesync, save.agreeObserved(Pipe, &link, .failed, &c.receipts));
++    for (c.read().?) |r| try t.expectEqual(0, r.saved);
++}
++
++test "v4 startup rejects peers without the reverse census" {
++    const engine = @import("engine.zig");
++    const config = engine.Setup{ .context = 262144, .slots = 2, .snapshots = true, .q5 = false };
++    var hello = engine.hello(config);
++    try t.expectEqual(4, hello[1]);
++    try t.expectEqual(config, try engine.setupOf(&hello));
++    hello[1] = 3;
++    try t.expectError(error.OtherBuild, engine.setupOf(&hello));
++}
+--- /dev/null
++++ b/zig/src/families/ergo/tp_progress.zig
+@@ -0,0 +1,60 @@
++//! Passive, scrape-time bounds on rank 0's signalled RoCE mesh work.
++//! No clocks or locks on the proxy, no probes, never drive the CQ here.
++const std = @import("std");
++
++const Seen = struct {
++    posted: u64,
++    done: u64,
++    busy: u64,
++    quiet: u64,
++};
++
++/// A dropped memory report does not establish failure or a zero memory value.
++pub fn fresh(bytes: u64, age_ns: u64, interval_ns: u64) ?u64 {
++    return if (bytes != 0 and interval_ns != 0 and age_ns <= interval_ns *| 3) bytes else null;
++}
++
++pub const Monitor = struct {
++    lock: std.atomic.Value(bool) = .init(false),
++    last: u64 = 0,
++    seen: [2][4]?Seen = @splat(@splat(null)),
++
++    pub fn observe(m: *Monitor, out: anytype, start: u64, now: u64, limit_ns: u64) void {
++        // Concurrent scrapes may omit timing, never wait for one another.
++        if (m.lock.swap(true, .acquire)) return;
++        defer m.lock.store(false, .release);
++        if (start <= m.last or now < start or limit_ns == 0) return;
++        m.last = now;
++        var busy: u64 = 0;
++        var stall: u64 = 0;
++        var have = false;
++        for (out.links, &m.seen) |rail, *track| {
++            for (rail, track) |link, *slot| {
++                const old = slot.*;
++                slot.* = null;
++                const q = link orelse continue;
++                if (q.done > q.posts) continue;
++                have = true;
++                if (q.posts == q.done) continue;
++                // Completions are ordered per QP. Only carry a time across samples
++                // while at least one previously posted request is still pending.
++                const prev = old orelse Seen{ .posted = 0, .done = 0, .busy = now, .quiet = now };
++                const held = q.posts >= prev.posted and q.done >= prev.done and q.done < prev.posted;
++                const next: Seen = .{
++                    .posted = q.posts,
++                    .done = q.done,
++                    .busy = if (held) prev.busy else now,
++                    .quiet = if (held and q.done == prev.done) prev.quiet else now,
++                };
++                slot.* = next;
++                busy = @max(busy, start -| next.busy);
++                stall = @max(stall, start -| next.quiet);
++            }
++        }
++        if (!have) return;
++        const ms = std.time.ns_per_ms;
++        out.pair_busy_ms = busy / ms;
++        out.pair_stall_ms = stall / ms;
++        out.pair_limit_ms = std.math.divCeil(u64, limit_ns, ms) catch return;
++    }
++};
+--- /dev/null
++++ b/zig/src/families/ergo/tp_progress_test.zig
+@@ -0,0 +1,61 @@
++const std = @import("std");
++const t = std.testing;
++const p = @import("tp_progress.zig");
++const Input = struct {
++    links: [2][4]?struct { posts: u64, done: u64 } = @splat(@splat(null)),
++    pair_busy_ms: ?u64 = null,
++    pair_stall_ms: ?u64 = null,
++    pair_limit_ms: ?u64 = null,
++};
++fn check(mon: *p.Monitor, now: u64, first: ?u64, second: ?u64, in: Input) !void {
++    var out = in;
++    mon.observe(&out, now * std.time.ns_per_ms, now * std.time.ns_per_ms, 500 * std.time.ns_per_ms);
++    try t.expectEqual(first, out.pair_busy_ms);
++    try t.expectEqual(second, out.pair_stall_ms);
++    try t.expectEqual(if (first == null) null else @as(?u64, 500), out.pair_limit_ms);
++}
++test "only an observed outstanding mesh request ages, not a slow generation or an idle peer" {
++    var mon: p.Monitor = .{};
++    var in: Input = .{};
++    try check(&mon, 101, null, null, in);
++    in.links[0][1] = .{ .posts = 6, .done = 6 };
++    try check(&mon, 201, 0, 0, in);
++    try check(&mon, 1101, 0, 0, in);
++    in.links[1][2] = .{ .posts = 5, .done = 2 };
++    try check(&mon, 1201, 0, 0, in);
++    in.links[0][1] = .{ .posts = 9, .done = 9 };
++    try check(&mon, 1701, 500, 500, in);
++    in.links[1][2] = .{ .posts = 6, .done = 3 };
++    try check(&mon, 2001, 800, 0, in);
++    try check(&mon, 2101, 900, 100, in);
++    // All the old work completed. The new pending work cannot inherit its start time.
++    in.links[1][2] = .{ .posts = 7, .done = 6 };
++    try check(&mon, 2901, 0, 0, in);
++    in.links[1][2] = .{ .posts = 7, .done = 7 };
++    try check(&mon, 3901, 0, 0, in);
++}
++test "an unavailable, incoherent, regressed or concurrent sample cannot create a stall" {
++    var mon: p.Monitor = .{};
++    var in: Input = .{};
++    in.links[0][2] = .{ .posts = 2, .done = 1 };
++    try check(&mon, 99, 0, 0, in);
++    try check(&mon, 100, 1, 1, in);
++    try check(&mon, 501, null, null, .{});
++    try check(&mon, 1001, 0, 0, in);
++    in.links[0][2] = .{ .posts = 3, .done = 4 };
++    try check(&mon, 2000, null, null, in);
++    in.links[0][2] = .{ .posts = 2, .done = 1 };
++    try check(&mon, 2201, 0, 0, in);
++    in.links[0][2] = .{ .posts = 1, .done = 0 };
++    try check(&mon, 2301, 0, 0, in);
++    try check(&mon, 2250, null, null, in);
++    mon.lock.store(true, .release);
++    try check(&mon, 3000, null, null, in);
++}
++test "memory is not stale or zero-filled and a stale heartbeat is not a GPU failure" {
++    const ms = std.time.ns_per_ms;
++    try t.expectEqual(@as(?u64, 42), p.fresh(42, 500 * ms, 500 * ms));
++    try t.expectEqual(null, p.fresh(0, ms, 500 * ms));
++    try t.expectEqual(null, p.fresh(42, 1501 * ms, 500 * ms));
++    try t.expectEqual(null, p.fresh(42, 0, 0));
++}
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -74,6 +74,7 @@
+     dir: []u8 = &.{}, // the model folder the learner writes its lessons into
+     follow_fn: ?*const fn (*anyopaque) anyerror!void = null,
+     health: ?api.HealthSource = null,
++    tp: ?api.TpSource = null, // immutable callback descriptor, installed before serving
+     startup_phase: @import("cuda_startup_phase.zig").Hook = null,
+     recording: ?*record.Recording = null, // --record: the recorder in front of the family's backend
+     witness: ?*cuda_witness.Witness = null, // --execution-witness on its first path, closed before the family
+@@ -639,3 +640,50 @@
+     _ = @import("copy_drafts_cuda_test.zig");
+     _ = cuda_families;
+ }
++
++test "family readiness reaches metrics-only Ergo TP without assuming spill from prefix reuse" {
++    const t = std.testing;
++    const Family = struct {
++        pub const model_type = "ergo";
++        reads: usize = 0,
++        pub fn tpObserve(ctx: *anyopaque, out: anytype) bool {
++            const f: *@This() = @ptrCast(@alignCast(ctx));
++            f.reads += 1;
++            out.ranks[0].kv_heads = 2;
++            out.ranks[3].mem_available = 32768;
++            out.pair_limit_ms = 123;
++            return true;
++        }
++        fn release(_: *anyopaque) void {}
++    };
++    for ([_]bool{ true, false }) |window| {
++        var family: Family = .{};
++        var target: lanes.fake.Fake = .{ .gpa = t.allocator };
++        defer target.deinit();
++        const h = try t.allocator.create(Host);
++        defer t.allocator.destroy(h);
++        h.* = .{ .gpa = t.allocator, .gpu = null, .family = &family, .release = Family.release, .inner = target.backend(), .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined };
++        h.readiness(struct {
++            pub const model_type = "other";
++            pub const tpObserve = Family.tpObserve;
++        });
++        try t.expect(h.tp == null);
++        h.readiness(Family);
++        if (window) h.kv.mode = .window;
++        try h.serve(t.io, .{ .exact_width = 8 }, 8, .{ .lanes = 2, .idle_prefix = true }, null, 0);
++        defer {
++            h.host.stop();
++            h.core.deinit();
++            h.cfg.deinit(t.allocator);
++        }
++        var result: api.Status = .{};
++        const e = h.host.engine();
++        e.status(&result, &.{});
++        try t.expect(family.reads == 0 and result.tp == null);
++        e.statusForMetrics(&result, &.{});
++        const tp = result.tp orelse return error.MissingTpSample;
++        try t.expect(family.reads == 1 and tp.ranks[0].kv_heads == 2 and tp.ranks[3].mem_available.? == 32768);
++        try t.expectEqual(window, tp.spill_disabled);
++        try t.expectEqual(123, tp.pair_limit_ms.?);
++    }
++}
+--- a/zig/src/native/cuda_startup_phase.zig
++++ b/zig/src/native/cuda_startup_phase.zig
+@@ -11,6 +11,13 @@
+ pub fn readiness(h: anytype, comptime F: type) void {
+     if (@hasDecl(F, "startup_phase")) h.startup_phase = F.startup_phase;
+     if (@hasDecl(F, "healthy")) h.health = .{ .ctx = h.family, .read = F.healthy };
++    if (comptime @hasDecl(F, "tpObserve") and @hasDecl(F, "model_type") and std.mem.eql(u8, F.model_type, "ergo")) {
++        h.tp = .{ .ctx = h.family, .read = struct {
++            fn read(ctx: *anyopaque, out: *api.Status.Tp) bool {
++                return F.tpObserve(ctx, out);
++            }
++        }.read };
++    }
+ }
+ fn note(h: anytype, phase: cuda.startup_watch.Phase) void {
+     if (h.startup_phase) |callback| callback(h.family, phase);
+@@ -43,6 +50,18 @@
+     errdefer kv_pages.unwatch(&h.kv); // a host that never starts leaves the pool reporting to no one
+     if (h.kv_count) |p| try h.host.countPool(p);
+     errdefer h.host.uncountPool();
++    if (h.tp) |tp| {
++        // A physical idle prefix can coexist with disk disabled. Prove this
++        // independently, after all storage hooks are installed, without ever
++        // traversing mutable caches or waking a worker during a scrape.
++        h.host.tp = .{
++            .ctx = tp.ctx,
++            .read = tp.read,
++            .spill_disabled = h.kv.mode == .window and h.kv.src == null and h.store == null and
++                h.prompts == null and h.host.cache == null and h.host.page_disk == null and
++                !info.prompt_cache and !info.cache_salt,
++        };
++    }
+     try h.host.start();
+     note(h, .ready);
+ }
+--- /dev/null
++++ b/zig/src/server/ergo_rank_metrics.zig
+@@ -0,0 +1,59 @@
++//! Live TP4 observations. Each physical rank holds a head slice of the SAME
++//! window. These byte counts must never be summed as independent token capacity.
++const std = @import("std");
++const Tp = @import("engine_api").Status.Tp;
++const Writer = std.Io.Writer;
++
++fn scalar(w: *Writer, comptime name: []const u8, v: u64) !void {
++    try w.print("tensorfold:" ++ name ++ " {d}\n", .{v});
++}
++
++fn sample(w: *Writer, comptime name: []const u8, rank: usize, value: u64) !void {
++    try w.print("tensorfold:" ++ name ++ "{{rank=\"{d}\"}} {d}\n", .{ rank, value });
++}
++
++fn peer(w: *Writer, tp: *const Tp, rank: usize) !void {
++    var posts: u64 = 0;
++    var done: u64 = 0;
++    var found = false;
++    for (tp.links) |rail| {
++        const q = rail[rank] orelse continue;
++        if (q.done > q.posts) return;
++        posts = std.math.add(u64, posts, q.posts) catch return;
++        done = std.math.add(u64, done, q.done) catch return;
++        found = true;
++    }
++    if (!found) return;
++    try sample(w, "tp_peer_posts_total", rank, posts);
++    try sample(w, "tp_peer_completions_total", rank, done);
++    try sample(w, "tp_peer_pending", rank, posts - done);
++}
++
++pub fn write(w: *Writer, tp: Tp) !void {
++    for (tp.ranks) |r| if (r.kv_heads == 0 or r.kv_bytes == 0) return;
++    for (tp.ranks, 0..) |r, i| {
++        try sample(w, "kv_shard_rank_kv_bytes", i, r.kv_bytes);
++        try sample(w, "kv_shard_rank_heads", i, r.kv_heads);
++        if (r.draft_bytes != 0) try sample(w, "kv_shard_rank_draft_bytes", i, r.draft_bytes);
++        if (r.snapshot_bytes != 0) {
++            try sample(w, "kv_shard_rank_snapshot_bytes", i, r.snapshot_bytes);
++            try sample(w, "kv_shard_rank_snapshot_saves_total", i, r.saved);
++            try sample(w, "kv_shard_rank_snapshot_restores_total", i, r.restored);
++        }
++        if (r.mem_available) |v| if (v > 0) try sample(w, "tp_mem_available_bytes", i, v);
++        if (i == 0) continue;
++        if (r.age_ms) |v| try sample(w, "tp_report_age_ms", i, v);
++        try peer(w, &tp, i);
++    }
++    if (tp.spill_disabled) try scalar(w, "spill_enabled", 0);
++    if (tp.pair_failed) |v| try scalar(w, "pair_failed", @intFromBool(v));
++    if (tp.pair_broken) |v| try scalar(w, "pair_broken", @intFromBool(v));
++    const busy = tp.pair_busy_ms orelse return;
++    const stall = tp.pair_stall_ms orelse return;
++    const limit = tp.pair_limit_ms orelse return;
++    if (stall > busy or limit == 0) return;
++    try scalar(w, "tp_stall_limit_ms", limit);
++    try scalar(w, "pair_busy_ms", busy);
++    try scalar(w, "pair_stall_ms", stall);
++    try scalar(w, "pair_stalled", @intFromBool(stall >= limit));
++}
+--- a/zig/src/server/idle_unload.zig
++++ b/zig/src/server/idle_unload.zig
+@@ -88,13 +88,21 @@
+
+     /// `readStatus`, and whether the stub answered it: its zero counts describe no engine, even while it closes.
+     pub fn readStatusParked(m: *Manager, srv: *server_mod.Server, out: *api.Status, stream_tokens: []u32) bool {
++        return m.readLocked(srv, out, stream_tokens, false);
++    }
++
++    pub fn readMetricsParked(m: *Manager, srv: *server_mod.Server, out: *api.Status, stream_tokens: []u32) bool {
++        return m.readLocked(srv, out, stream_tokens, true);
++    }
++
++    fn readLocked(m: *Manager, srv: *server_mod.Server, out: *api.Status, stream_tokens: []u32, comptime metrics: bool) bool {
+         m.mutex.lockUncancelable(m.io);
+         defer m.mutex.unlock(m.io);
+         if (m.parked) {
+             out.* = .{ .healthy = false }; // the parked stub's answer, no closed-engine read
+             return true;
+         }
+-        srv.engine.status(out, stream_tokens);
++        if (metrics) srv.engine.statusForMetrics(out, stream_tokens) else srv.engine.status(out, stream_tokens);
+         return false;
+     }
+
+--- a/zig/src/server/metrics.zig
++++ b/zig/src/server/metrics.zig
+@@ -227,6 +227,9 @@
+         const keeps = info.prompt_cache or info.idle_prefix;
+         if (keeps or ergo_load != null) try gauge(w, "prompt_tokens_cached_total", "counter", "Prompt tokens of finished requests restored from kept prompt states.", snap.cached);
+         if (info.prompt_cache) try snap.cache.render(w, prefix);
++        if (ergo_load != null and info.kv_head_ranks == 4 and status.healthy and !status.warming) {
++            if (status.tp) |tp| try @import("ergo_rank_metrics.zig").write(w, tp);
++        }
+         if (ergo_load) |load| if (ergo.windows(load, info)) |view| {
+             if (view.phases.progress) |progress|
+                 try gauge(w, "prefill_progress_tokens", "gauge", "Foreground prompt positions filled, including confirmed prefix restores.", progress);
+--- a/zig/src/server/pair_health_test.zig
++++ b/zig/src/server/pair_health_test.zig
+@@ -374,3 +374,75 @@
+     producer.publish(.{ .running = 2, .phases = .{ .decoding = 2 } }, null, .{ .mode = .window, .lanes_free = 1 });
+     try t.expect(std.mem.indexOf(u8, try metrics(srv, a), "kv_shard_parts") == null);
+ }
++
++test "pair failure: Ergo metrics read four actual reports, not four logical pools or synthetic spill" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var state: State = .{};
++    var rig: Rig = .{};
++    try rig.init(&state);
++    defer rig.deinit();
++    rig.host.info_.lanes = 2;
++    rig.host.info_.context_window = 262144;
++    rig.host.info_.kv_head_ranks = 4;
++    rig.host.capacity = .{ .mode = .window };
++    const Sample = struct {
++        calls: usize = 0,
++        enabled: bool = true,
++        data: api.Status.Tp = .{},
++        fn read(ctx: *anyopaque, out: *api.Status.Tp) bool {
++            const self: *@This() = @ptrCast(@alignCast(ctx));
++            self.calls += 1;
++            out.* = self.data;
++            return self.enabled;
++        }
++    };
++    var fixture: Sample = .{};
++    for (&fixture.data.ranks, 0..) |*r, i| r.* = .{ .kv_bytes = 4000 + i, .kv_heads = 2 };
++    fixture.data.ranks[3].mem_available = 9876;
++    fixture.data.ranks[3].age_ms = 18;
++    fixture.data.ranks[1].age_ms = 9000;
++    fixture.data.links[0][1] = .{ .posts = 12, .done = 11 };
++    fixture.data.links[1][1] = .{ .posts = 4, .done = 4 };
++    fixture.data.pair_busy_ms = 600;
++    fixture.data.pair_stall_ms = 500;
++    fixture.data.pair_limit_ms = 500;
++    fixture.data.pair_failed = false;
++    fixture.data.pair_broken = false;
++    rig.host.tp = .{ .ctx = &fixture, .read = Sample.read, .spill_disabled = true };
++    const srv = try rig.server(null);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    srv.load.attach(srv.engine);
++    rig.host.load.producer.?.publish(.{ .running = 1, .phases = .{ .decoding = 1 } }, null, .{ .mode = .window, .lanes_free = 1 });
++    _ = try health(srv, a);
++    try t.expectEqual(0, fixture.calls);
++    const wire = try metrics(srv, a);
++    try t.expectEqual(1, fixture.calls);
++    for ([_][]const u8{
++        "kv_shard_ranks 4",                   "kv_shard_parts 1",                         "kv_shard_rank_kv_bytes{rank=\"3\"} 4003",
++        "kv_shard_rank_heads{rank=\"0\"} 2",  "tp_mem_available_bytes{rank=\"3\"} 9876",  "tp_report_age_ms{rank=\"1\"} 9000",
++        "tp_peer_posts_total{rank=\"1\"} 16", "tp_peer_completions_total{rank=\"1\"} 15", "tp_peer_pending{rank=\"1\"} 1",
++        "pair_failed 0",                      "pair_broken 0",                            "pair_busy_ms 600",
++        "pair_stall_ms 500",                  "pair_stalled 1",                           "tp_stall_limit_ms 500",
++        "spill_enabled 0",
++    }) |line| try t.expectEqual(1, std.mem.count(u8, wire, try std.fmt.allocPrint(a, "tensorfold:{s}\n", .{line})));
++    try t.expectEqual(4, std.mem.count(u8, wire, "tensorfold:kv_shard_rank_kv_bytes{"));
++    for ([_][]const u8{ "spill_stored_bytes", "spill_writes", "tp_mem_available_bytes{rank=\"1\"}", "kv_shard_rank_snapshot_saves_total", "kv_shard_rank_copies", "kv_shard_rank_prompt_fetches", "kv_shard_part_free{part=\"1\"}" }) |line|
++        try t.expect(std.mem.indexOf(u8, wire, line) == null);
++    for (&fixture.data.ranks) |*r| r.snapshot_bytes = 90;
++    fixture.data.ranks[1].restored = 18;
++    fixture.data.ranks[2].saved = 32;
++    fixture.data.pair_stall_ms = 499;
++    const next = try metrics(srv, a);
++    for ([_][]const u8{ "kv_shard_rank_snapshot_saves_total{rank=\"2\"} 32\n", "kv_shard_rank_snapshot_restores_total{rank=\"1\"} 18\n", "tensorfold:pair_stalled 0\n" }) |line|
++        try t.expect(std.mem.indexOf(u8, next, line) != null);
++    fixture.enabled = false;
++    try t.expect(std.mem.indexOf(u8, try metrics(srv, a), "kv_shard_rank_kv_bytes") == null);
++    fixture.enabled = true;
++    rig.host.stale.store(true, .release);
++    const unavailable = try metrics(srv, a);
++    try t.expect(std.mem.indexOf(u8, unavailable, "pair_failed 0") == null);
++    try t.expect(std.mem.indexOf(u8, unavailable, "kv_shard_rank_kv_bytes") == null);
++}
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -212,7 +212,7 @@
+     if (srv.idle_manager) |m| {
+         var status: api.Status = .{};
+         var streams: [512]u32 = undefined;
+-        const stub = m.readStatusParked(srv, &status, &streams); // the manager lock guards the read; no engine write
++        const stub = m.readMetricsParked(srv, &status, &streams);
+         const info = m.readInfo(srv);
+         const memory = m.readMemory(srv, false);
+         // parked: no engine holds counters; the HTTP and process families still render
+@@ -224,7 +224,7 @@
+     } else {
+         var status: api.Status = .{};
+         var streams: [512]u32 = undefined;
+-        srv.engine.status(&status, &streams);
++        srv.engine.statusForMetrics(&status, &streams);
+         if (liveRead(snap, status)) {
+             ledgerCounts(&status, snap);
+             srv.metrics.renderLive(srv.io, &out.writer, status, streams[0..@min(status.streams, streams.len)], srv.info, srv.engine.memory(false), srv.info.context_window, if (reply_text.isErgo(srv.markers)) snap else null) catch return;

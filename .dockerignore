@@ -1,6 +1,11 @@
-# The image build reads only patches/engine/ (docker/Dockerfile is passed with -f); everything else stays out of
+# The image build reads only the patch selector and the three patch directories (docker/Dockerfile is passed with -f); everything else stays out of
 # the context: logs/, .state/, .git, models, caches.
 **
 !patches/
+!patches/series.sh
 !patches/engine/
 !patches/engine/**
+!patches/engine-mul1/
+!patches/engine-mul1/**
+!patches/engine-extended/
+!patches/engine-extended/**

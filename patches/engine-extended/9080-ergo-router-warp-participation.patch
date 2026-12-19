@@ -1,0 +1,16 @@
+--- a/zig/kernels/cuda/ergo/glue.cu
++++ b/zig/kernels/cuda/ergo/glue.cu
+@@ -1374,11 +1374,12 @@
+     }
+     __syncthreads();
+     if (warp == 0 && lane < 8) {
++        // Only lanes 0..7 consume the eight per-warp partials (XOR 4, 2, 1).
+ #pragma unroll
+         for (int m = 0; m < BM; ++m) {
+             float s = sm[m][lane];
+ #pragma unroll
+-            for (int o = 4; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
++            for (int o = 4; o > 0; o >>= 1) s += __shfl_xor_sync(0x000000ffu, s, o);
+             if (lane == 0 && r0 + m < rows) y[(size_t)(r0 + m) * n + col] = s;
+         }
+     }

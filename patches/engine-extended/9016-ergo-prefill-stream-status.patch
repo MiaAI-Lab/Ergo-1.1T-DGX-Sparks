@@ -1,0 +1,43 @@
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -92,6 +92,10 @@
+     // before cache lookup and after a successful submission, only in prefill.
+     probe: usize = 0,
+     main_stream: @FieldType(Stream, "handle") = std.mem.zeroes(@FieldType(Stream, "handle")),
++    // Only bound by a probed prefill. Sample raw driver results without
++    // waiting or changing the original Lt error and retry policy.
++    stream_query: ?*const fn (@FieldType(Stream, "handle")) callconv(.c) c_int = null,
++    prefill_aux: @FieldType(Stream, "handle") = std.mem.zeroes(@FieldType(Stream, "handle")),
+     chunk: usize = 0,
+     seq: usize = 0,
+
+@@ -106,10 +110,18 @@
+
+         fn emit(t: Trace, g: *const Gemms, stage: []const u8, cached: ?bool, need: ?usize, fault_code: ?anyerror) void {
+             if (g.probe == 0 or g.offset == null) return;
+-            std.debug.print("[ergo-lt] rank={d} chunk={d} offset={?d} layer={?d} seq={d} stage={s} tag={s} stream={s} rows={d} n={d} k={d} out={s} cached={?} entries={d} ws_need={?d} align256={} error={s}\n", .{
++            var main_q: ?c_int = null;
++            var aux_q: ?c_int = null;
++            if (g.stream_query) |query| {
++                if (fault_code != null or std.mem.eql(u8, stage, "select") or std.mem.eql(u8, stage, "submit")) {
++                    main_q = query(g.main_stream);
++                    aux_q = query(g.prefill_aux);
++                }
++            }
++            std.debug.print("[ergo-lt] rank={d} chunk={d} offset={?d} layer={?d} seq={d} stage={s} tag={s} stream={s} rows={d} n={d} k={d} out={s} cached={?} entries={d} ws_need={?d} align256={} error={s} main_q={?d} aux_q={?d}\n", .{
+                 g.rank, g.chunk, g.offset, g.layer, g.seq, stage, t.tag, if (t.main) "main" else "other",
+                 t.rows, t.n, t.k, @tagName(t.out), cached, g.plans.count(), need, t.aligned,
+-                if (fault_code) |e| @errorName(e) else "-",
++                if (fault_code) |e| @errorName(e) else "-", main_q, aux_q,
+             });
+         }
+
+@@ -8316,6 +8328,8 @@
+         m.gemms.offset = p0;
+         if (m.gemms.probe != 0) {
+             m.gemms.main_stream = s.handle;
++            m.gemms.prefill_aux = m.s_aux.handle;
++            m.gemms.stream_query = m.d.api.cuStreamQuery;
+             m.gemms.chunk +%= 1;
+             m.gemms.seq = 0;
+         }

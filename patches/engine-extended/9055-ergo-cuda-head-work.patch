@@ -1,0 +1,82 @@
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -152,6 +152,7 @@
+         return .{
+             .ptr = h,
+             .round_observer = h.inner.round_observer,
++            .head_work = h.inner.head_work,
+             .vtable = &h.vtable,
+             .first_before_draft = h.inner.first_before_draft,
+             .penalties = h.inner.penalties,
+@@ -558,6 +559,44 @@
+     try @import("cuda_prompt_cancel_test.zig").check(Host, Host.serve);
+ }
+
++test "family readiness reaches the original head counters through single and shared CUDA verification" {
++    const a = std.testing.allocator;
++    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
++    var costs: [16]lanes.config.Cost = undefined;
++    for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 5.0 + 0.8 * @as(f64, @floatFromInt(w)) };
++    var cfg = try lanes.Config.init(a, .{ .exact_width = 16, .gpu_tokens = true, .mtp = true, .speculate = true, .drafts = 4, .window_costs = &costs, .mtp_step_ms = 0.5, .hidden_rows = true, .batch_rows = 32, .max_streams = 4, .draft_streams = true }, 16, 15);
++    defer cfg.deinit(a);
++    for ([_]usize{ 1, 2, 4 }) |n| {
++        var fake = lanes.fake.Fake{ .gpa = a };
++        defer fake.deinit();
++        var host: Host = undefined;
++        host.gpu = null;
++        host.prompts = null;
++        host.inner = fake.backend();
++        try std.testing.expect(host.backend().head_work == null);
++        var sink: lanes.backend.Backend.HeadWork = .{};
++        host.inner.head_work = &sink;
++        var clock: lanes.fake.FixedClock = .{};
++        var core = lanes.Engine.init(a, &cfg, host.backend(), clock.clock());
++        defer core.deinit();
++        var clients: [4]lanes.Stream = undefined;
++        var started: usize = 0;
++        defer for (clients[0..started]) |*s| s.deinit(a);
++        for (clients[0..n], 0..) |*s, i| {
++            s.* = try lanes.Stream.init(a, .{ .id = "abcd"[i..][0..1], .prompt = &prompt, .max_new = 128, .eos = &.{}, .drafts = true });
++            started += 1;
++            try core.addStream(s);
++        }
++        while (core.activeCount() > 0) try core.step();
++        const totals = sink.read();
++        try std.testing.expect(core.drafted > 0 and core.accepted > 0);
++        try std.testing.expectEqual(core.drafted, totals.verified);
++        try std.testing.expectEqual(core.accepted, totals.accepted);
++        try std.testing.expectEqual(0, totals.batches);
++        try std.testing.expect(core.backend.head_work == &sink);
++    }
++}
++
+ test "family readiness reaches production lane admission without binding CUDA" {
+     try @import("cuda_health_test.zig").check(Host, Host.readiness, Host.serve);
+ }
+--- a/zig/src/core/lanes/recorder.zig
++++ b/zig/src/core/lanes/recorder.zig
+@@ -239,7 +239,7 @@
+     pub fn backend(x: *Recorded) be.Backend {
+         const v = x.inner.vtable;
+         x.table = .{ .prefill = prefill, .prefill_step = if (v.prefill_step != null) prefillStep else null, .cancel_prefill = if (v.cancel_prefill != null) cancelPrefill else null, .prefill_many = if (v.prefill_many != null) prefillMany else null, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .draft_capacity = if (v.draft_capacity != null) draftCapacity else null, .proposal_draft = if (v.proposal_draft != null) plannedDraft else null, .clear_proposals = if (v.clear_proposals != null) clearProposals else null, .unspeculate = if (v.unspeculate != null) unspeculate else null, .probabilities = if (v.probabilities != null) probabilities else null, .tree = if (v.tree != null) tree else null, .alternatives = if (v.alternatives != null) alternatives else null, .prepare_features = if (v.prepare_features != null) prepareFeatures else null, .features = features, .first_row = if (v.first_row != null) firstRow else null, .first_masked = if (v.first_masked != null) firstMasked else null, .score = if (v.score != null) score else null, .held = if (v.held != null) held else null, .prompt_rows = v.prompt_rows, .release = release };
+-        return .{ .proposal_head = x.inner.proposal_head, .ptr = x, .round_observer = x.inner.round_observer, .vtable = &x.table, .first_before_draft = x.inner.first_before_draft, .keep_full_lone = x.inner.keep_full_lone, .penalties = x.inner.penalties, .chunk_invariant = x.inner.chunk_invariant, .warm_images = x.inner.warm_images };
++        return .{ .proposal_head = x.inner.proposal_head, .ptr = x, .round_observer = x.inner.round_observer, .head_work = x.inner.head_work, .vtable = &x.table, .first_before_draft = x.inner.first_before_draft, .keep_full_lone = x.inner.keep_full_lone, .penalties = x.inner.penalties, .chunk_invariant = x.inner.chunk_invariant, .warm_images = x.inner.warm_images };
+     }
+
+     fn of(p: *anyopaque) *Recorded {
+--- a/zig/src/core/lanes/recorder_test.zig
++++ b/zig/src/core/lanes/recorder_test.zig
+@@ -284,10 +284,13 @@
+         inner.penalties = enabled;
+         inner.chunk_invariant = enabled;
+         inner.keep_full_lone = enabled;
++        var sink: @import("backend.zig").Backend.HeadWork = .{};
++        inner.head_work = if (enabled) &sink else null;
+         var recorded = try rec.Recorded.init(inner, &recorder);
+         try std.testing.expectEqual(enabled, recorded.backend().first_before_draft);
+         try std.testing.expectEqual(enabled, recorded.backend().penalties);
+         try std.testing.expectEqual(enabled, recorded.backend().chunk_invariant);
+         try std.testing.expectEqual(enabled, recorded.backend().keep_full_lone);
++        try std.testing.expect(recorded.backend().head_work == inner.head_work);
+     }
+ }

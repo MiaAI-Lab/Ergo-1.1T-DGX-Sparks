@@ -1,0 +1,488 @@
+--- a/zig/src/core/lane_host_backlog.zig
++++ b/zig/src/core/lane_host_backlog.zig
+@@ -10,7 +10,7 @@
+     stalls: std.atomic.Value(u64) = .init(0), // and cancelled for a stalled reader
+ };
+
+-/// One job's hold (engine thread only): this host paused its stream; at `since` its client had `seen` tokens unread.
++/// One job's hold (held changes under the host lock): this host paused its stream; at `since` its client had `seen` tokens unread.
+ pub const Watch = struct { held: bool = false, since: i96 = 0, seen: u32 = 0, stalled: bool = false };
+
+ /// A turn's started streams: held for their readers, and free to run (a backend's own pause is neither).
+@@ -48,14 +48,19 @@
+                 continue;
+             }
+             job.stream.paused = true;
+-            w.* = .{ .held = true, .since = clock(h, &now), .seen = n };
++            const since = clock(h, &now);
++            h.lock();
++            w.* = .{ .held = true, .since = since, .seen = n };
++            h.unlock(); // publish a pause even when every reader is held
+             _ = lim.pauses.fetchAdd(1, .monotonic);
+             c.held += 1;
+             continue;
+         }
+         if (n <= lim.limit / 2) {
+             job.stream.paused = false;
++            h.lock();
+             w.held = false;
++            h.unlock();
+             c.running += 1;
+             continue;
+         }
+--- a/zig/src/core/lane_host_load.zig
++++ b/zig/src/core/lane_host_load.zig
+@@ -228,8 +228,15 @@
+         waiting_tokens += job.request.prompt.len;
+         by_reason[@backingInt(job.wait_reason)] += 1; // stored on the admission path: nothing is asked here
+     }
+-    const left = filling(h);
++    // These sources are installed before the host starts. Never traverse a
++    // mutable cache or query a GPU while serving a health request.
++    var phases: ledger.Phases = .{ .retention_disabled = h.cache == null and h.page_disk == null and
++        h.idle_flush == null and h.fsr == null and h.learner == null and
++        !h.info_.idle_prefix and !h.info_.prompt_cache };
++    const window = h.rounds == null and h.capacity != null and h.capacity.?.mode == .window;
++    const left = filling(h, if (window) &phases else null);
+     return .{
++        .phases = if (window) phases else null,
+         .running = @intCast(h.admitted.items.len),
+         .waiting = @intCast(h.queued.items.len),
+         .waiting_prompt_tokens = waiting_tokens,
+@@ -245,13 +252,22 @@
+ }
+
+ /// Prompt tokens left in the foreground passes filling now: 0 for none, null when the backend reports no progress.
+-fn filling(h: *const LaneHost) ?u64 {
++fn filling(h: *const LaneHost, phases: ?*ledger.Phases) ?u64 {
+     var left: u64 = 0;
+     var any = false;
+     for (h.admitted.items) |job| {
++        if (phases) |p| {
++            // Read only host-locked fields, never the engine-owned Stream.paused.
++            if (job.backlog.held) p.paused += 1 else if (job.prefilled == null) p.prefilling += 1 else p.decoding += 1;
++        }
+         if (!job.fill_on.load(.acquire) or job.request.background or !job.load.on) continue; // reported: none left
+         any = true;
+         const done: u64 = if (job.load.sure) job.stream.fill_at.load(.monotonic) else 0; // a reuse hint is not progress
++        if (phases) |p| {
++            if (!job.load.sure or !h.core.backend.vtable.reports_fill or done > job.request.prompt.len) {
++                p.progress = null;
++            } else if (p.progress) |*n| n.* += done;
++        }
+         left += job.request.prompt.len -| done;
+     }
+     if (any and !h.core.backend.vtable.reports_fill) return null;
+--- a/zig/src/core/lane_host_load_test.zig
++++ b/zig/src/core/lane_host_load_test.zig
+@@ -410,3 +410,48 @@
+     try std.testing.expectEqual(@as(?u32, 1), watch.free);
+     try std.testing.expectEqual(@as(u32, 2), ledger.read().capacity.?.lanes_free);
+ }
++
++test "prefill service: fixed windows expose one coherent phase and progress count per admitted job" {
++    const t = std.testing;
++    const fill = @import("lane_host_fill.zig");
++    var rig: Rig = undefined;
++    try rig.initWith(.{ .lanes = 2 }, t.io, .stepped);
++    defer rig.deinit();
++    const h = &rig.host;
++    h.capacity = .{ .mode = .window };
++    var ledger: Ledger = .init(t.io);
++    ledger.attach(h.engine());
++    defer ledger.detach(false);
++    var unread: std.atomic.Value(u32) = .init(0);
++    var one: Box = .{};
++    var two: Box = .{};
++    const ids = [_]u32{ 2, 7, 1, 8, 2, 8 };
++    const a: Request = .{ .prompt = &ids, .max_tokens = 12, .unread = &unread };
++    const b: Request = .{ .prompt = &ids, .max_tokens = 12 };
++    defer @import("lane_host_end.zig").closeAll(h);
++    try h.engine().submit(1, &a, one.sink());
++    try h.engine().submit(2, &b, two.sink());
++    try t.expectEqual(0, ledger.read().requests.?.phases.?.prefilling);
++    while (h.admitOne()) {}
++    try t.expectEqual(2, ledger.read().requests.?.phases.?.prefilling);
++    _ = fill.step(h, 0);
++    try t.expectEqual(2, ledger.read().requests.?.phases.?.progress.?);
++    _ = fill.step(h, 0);
++    _ = fill.step(h, 0);
++    const mixed = ledger.read().requests.?.phases.?;
++    try t.expectEqual(1, mixed.decoding);
++    try t.expectEqual(1, mixed.prefilling);
++    try t.expectEqual(0, mixed.progress.?);
++    unread.store(1024, .release);
++    @import("lane_host_backlog.zig").step(h);
++    if (h.admitted.items[0].stream.inflight != null) {
++        try h.core.step(); // a pipelined first token drains before a slow reader can pause
++        @import("lane_host_backlog.zig").step(h);
++    }
++    const stalled = ledger.read().requests.?.phases.?;
++    try t.expectEqual(1, stalled.paused);
++    try t.expectEqual(0, stalled.decoding);
++    unread.store(0, .release);
++    @import("lane_host_backlog.zig").step(h);
++    try t.expectEqual(1, ledger.read().requests.?.phases.?.decoding);
++}
+--- a/zig/src/core/load_ledger.zig
++++ b/zig/src/core/load_ledger.zig
+@@ -11,8 +11,19 @@
+ /// How an engine holds its KV state: a window a lane, one page pool, or both.
+ pub const Mode = enum { window, paged, mixed };
+
++/// Fixed-window host phases. Prefill includes lane setup, pause means a slow
++/// reader has retained a lane. Progress counts foreground prompt positions.
++pub const Phases = struct {
++    retention_disabled: bool = false,
++    prefilling: u32 = 0,
++    decoding: u32 = 0,
++    paused: u32 = 0,
++    progress: ?u64 = 0,
++};
++
+ /// The `requests` group: counts, queued prompt work and the host's lane give-ups.
+ pub const Requests = struct {
++    phases: ?Phases = null,
+     running: u32 = 0,
+     waiting: u32 = 0,
+     waiting_prompt_tokens: u64 = 0,
+@@ -108,6 +119,7 @@
+     mutex: std.Io.Mutex = .init,
+     instance: [32]u8,
+     start_s: i64,
++    start_ns: ?u64 = null,
+     parked: bool = false,
+     lanes: u32 = 0,
+     http: [groups]u32 = @splat(0),
+@@ -124,7 +136,8 @@
+     pub fn init(io: std.Io) Ledger {
+         var bytes: [16]u8 = undefined;
+         io.random(&bytes); // an identity, not a secret: request seeds keep the secure source to themselves
+-        return .{ .io = io, .instance = std.fmt.bytesToHex(bytes, .lower), .start_s = std.Io.Clock.real.now(io).toSeconds() };
++        const start = std.Io.Clock.real.now(io);
++        return .{ .io = io, .instance = std.fmt.bytesToHex(bytes, .lower), .start_s = start.toSeconds(), .start_ns = std.math.cast(u64, start.toNanoseconds()) };
+     }
+
+     /// `engine` becomes the producer: a new epoch, no engine values until it publishes, its handle through `load`.
+--- /dev/null
++++ b/zig/src/server/ergo_telemetry.zig
+@@ -0,0 +1,87 @@
++//! Ergo's native health values. Engine totals include direct requests and probes.
++const std = @import("std");
++const json = @import("json");
++const api = @import("engine_api");
++const ledger = api.load_ledger;
++
++pub const Totals = struct { prompt: u64, generation: u64, cached: u64, prefill_s: f64 };
++
++pub const Windows = struct {
++    lanes: u32,
++    phases: ledger.Phases,
++    positions: ?struct { total: u64, free: u64 } = null,
++};
++
++/// Publish only the scheduler's coherent fixed-window census. A lane reserves
++/// its entire context at admission. This is neither paged KV nor resident bytes.
++pub fn windows(s: ledger.Snapshot, info: api.Info) ?Windows {
++    const r = s.requests orelse return null;
++    const c = s.capacity orelse return null;
++    const p = r.phases orelse return null;
++    if (s.parked or c.mode != .window or s.pool != null or s.lanes == 0 or s.lanes != info.lanes) return null;
++    if (r.running > s.lanes or @as(u64, p.prefilling) + p.decoding + p.paused != r.running) return null;
++    var result: Windows = .{ .lanes = s.lanes, .phases = p };
++    const limit: u64 = info.context_window;
++    // A lowered memory ceiling can leave nominal lanes neither in use nor free.
++    if (limit > 0 and c.lanes_free == s.lanes - r.running) {
++        result.positions = .{ .total = limit * s.lanes, .free = limit * c.lanes_free };
++    }
++    return result;
++}
++
++pub fn health(a: std.mem.Allocator, o: *json.Object, counts: Totals, view: ?Windows) !void {
++    try o.put(a, "prompt_tokens_total", try json.intValue(a, counts.prompt));
++    try o.put(a, "completion_tokens_total", try json.intValue(a, counts.generation));
++    try o.put(a, "cached_tokens_total", try json.intValue(a, counts.cached));
++    try o.put(a, "prefill_seconds_total", .{ .float = counts.prefill_s });
++    const v = view orelse return;
++    const streams = try json.newObject(a);
++    try streams.put(a, "max", try json.intValue(a, v.lanes));
++    try streams.put(a, "decoding", try json.intValue(a, v.phases.decoding));
++    try streams.put(a, "prefilling", try json.intValue(a, v.phases.prefilling));
++    try streams.put(a, "paused", try json.intValue(a, v.phases.paused));
++    try o.put(a, "streams", .{ .object = streams });
++    const positions = v.positions orelse return;
++    try o.put(a, "pool_mode", .{ .string = "window" });
++    try o.put(a, "pool_accounting", .{ .string = "whole_lane_reservations" });
++    try o.put(a, "pool_tokens", try json.intValue(a, positions.total));
++    try o.put(a, "pool_free_tokens", try json.intValue(a, positions.free));
++}
++
++/// A fixed window with no retention has exactly two possible owners: its
++/// admitted lane, or nobody. There is no placement allocator, so neither
++/// layout blocks nor evictions can occur. Saturated lanes queue normally.
++pub fn cacheView(a: std.mem.Allocator, io: std.Io, epoch: ?u64, view: ?Windows, s: ledger.Snapshot, info: api.Info) !?json.Value {
++    const v = view orelse return null;
++    const p = v.positions orelse return null;
++    const work = s.work orelse return null;
++    const r = s.requests orelse return null;
++    if (!v.phases.retention_disabled or info.idle_prefix or info.prompt_cache or info.cache_salt or info.warm_turns or
++        info.prompt_cache_capacity != null or info.prompt_cache_plan != null or info.draft_kv != null or
++        info.ledger != null or info.admit != null or info.folded_memory or info.slide_conversations or
++        work.prefill_cache != 0 or r.restore_fallbacks != 0) return null;
++    const start = epoch orelse return null;
++    const now = std.math.cast(u64, std.Io.Clock.real.now(io).toNanoseconds()) orelse return null;
++    const active = @as(u64, r.running) * info.context_window;
++    if (start == 0 or now < start or active > p.total or p.free != p.total - active) return null;
++    const o = try json.newObject(a);
++    try o.put(a, "schema_version", .{ .int = "1" });
++    try o.put(a, "engine_epoch", .{ .string = try std.fmt.allocPrint(a, "{d}", .{start}) });
++    try o.put(a, "observed_unix_ns", try json.intValue(a, now));
++    try o.put(a, "consistent", .{ .bool = true });
++    try o.put(a, "context_limit_positions", try json.intValue(a, info.context_window));
++    try o.put(a, "stream_capacity", try json.intValue(a, v.lanes));
++    const pool = try json.newObject(a);
++    try pool.put(a, "capacity_positions", try json.intValue(a, p.total));
++    try pool.put(a, "active_reserved_positions", try json.intValue(a, active));
++    try pool.put(a, "unclaimed_positions", try json.intValue(a, p.free));
++    for ([_][]const u8{ "retained_prefix_positions", "retained_growth_positions", "valid_states", "invalidations_total", "placement_blocks_total" }) |name|
++        try pool.put(a, name, .{ .int = "0" });
++    try o.put(a, "pool", .{ .object = pool });
++    const prompt = try json.newObject(a);
++    try prompt.put(a, "enabled", .{ .bool = false });
++    for ([_][]const u8{ "budget_bytes", "held_bytes", "spare_bytes", "entries", "hits_total", "misses_total", "evictions_total", "refusals_total", "failures_total", "failures_keep_total", "failures_restore_total", "failures_peer_forget_total" }) |name|
++        try prompt.put(a, name, .{ .int = "0" });
++    try o.put(a, "prompt_state", .{ .object = prompt });
++    return .{ .object = o };
++}
+--- a/zig/src/server/metrics.zig
++++ b/zig/src/server/metrics.zig
+@@ -175,8 +175,22 @@
+         try gauge(w, "client_disconnections_total", "counter", "Requests a client left before the reply left the server.", snap.disconnects);
+     }
+
++    const ergo = @import("ergo_telemetry.zig");
++
++    /// One snapshot of completed work. This includes direct engine clients.
++    pub fn totals(m: *Metrics, io: std.Io) ergo.Totals {
++        m.mutex.lockUncancelable(io);
++        defer m.mutex.unlock(io);
++        return .{ .prompt = m.prompt, .generation = m.generation, .cached = m.cached, .prefill_s = m.prefill.total };
++    }
++
+     /// The scrape body, ending in a newline.
+     pub fn render(m: *Metrics, io: std.Io, w: *std.Io.Writer, status: api.Status, streams: []const u32, info: api.Info, memory: ?api.Memory, window: u32) !void {
++        return m.renderLive(io, w, status, streams, info, memory, window, null);
++    }
++
++    /// A model can report zero restored tokens even when lookups are disabled.
++    pub fn renderLive(m: *Metrics, io: std.Io, w: *std.Io.Writer, status: api.Status, streams: []const u32, info: api.Info, memory: ?api.Memory, window: u32, ergo_load: ?api.load_ledger.Snapshot) !void {
+         var snap: Metrics = undefined;
+         const requests = blk: {
+             m.mutex.lockUncancelable(io);
+@@ -211,8 +225,16 @@
+                 try w.print("{s}prompt_cache_miss_total{{reason=\"{s}\"}} {d}\n", .{ prefix, reason, v });
+         }
+         const keeps = info.prompt_cache or info.idle_prefix;
+-        if (keeps) try gauge(w, "prompt_tokens_cached_total", "counter", "Prompt tokens of finished requests restored from kept prompt states.", snap.cached);
++        if (keeps or ergo_load != null) try gauge(w, "prompt_tokens_cached_total", "counter", "Prompt tokens of finished requests restored from kept prompt states.", snap.cached);
+         if (info.prompt_cache) try snap.cache.render(w, prefix);
++        if (ergo_load) |load| if (ergo.windows(load, info)) |view| {
++            if (view.phases.progress) |progress|
++                try gauge(w, "prefill_progress_tokens", "gauge", "Foreground prompt positions filled, including confirmed prefix restores.", progress);
++            if (view.positions) |p| {
++                try gauge(w, "window_capacity_positions", "gauge", "Logical context positions in all fixed lane windows.", p.total);
++                try gauge(w, "window_available_positions", "gauge", "Logical positions in unreserved lanes, available one whole window at a time.", p.free);
++            }
++        };
+         try gauge(w, "generation_tokens_total", "counter", "Generated tokens of finished requests.", snap.generation);
+         const live = streams[0..@min(status.streams, streams.len)];
+         try family(w, "kv_cache_usage_ratio", "gauge", "Tokens in a stream cache divided by that stream's context window.");
+--- a/zig/src/server/pair_health_test.zig
++++ b/zig/src/server/pair_health_test.zig
+@@ -212,3 +212,134 @@
+     const orphan = stop_pair.wait(srv, Listener{ .inherited = true, .alive = false }, t.io, &stop);
+     try t.expect(orphan.orphaned and orphan.pair == null);
+ }
++
++test "pair failure: Ergo health reports finished request totals, even with idle prefix disabled, and does not expose keyed stats" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var state: State = .{};
++    var rig: Rig = .{};
++    try rig.init(&state);
++    defer rig.deinit();
++    var problem: []const u8 = "";
++    var keys = try auth.Store.init(t.allocator, &.{"sk-test-only"}, "", null, false, &problem);
++    defer keys.deinit();
++    for ([_]bool{ false, true }) |keyed| {
++        const srv = try rig.server(if (keyed) &keys else null);
++        defer srv.deinit();
++        try t.expect(std.mem.indexOf(u8, try health(srv, a), "prompt_tokens_total") == null);
++        srv.markers = @import("reply_text.zig").ergo_markers;
++        srv.metrics.note(t.io, 120, 0, 32, 0, 0, 31, 4, 1.5, 2.5, 1.5, null);
++        srv.metrics.note(t.io, 80, 0, 8, 0, 0, 7, 3, 0.25, 2.75, 0.25, null);
++        const reply = try health(srv, a);
++        for ([_][]const u8{ "\"prompt_tokens_total\": 200", "\"completion_tokens_total\": 40", "\"prefill_seconds_total\": 1.75", "\"cached_tokens_total\": 0" }) |field|
++            try t.expectEqual(!keyed, std.mem.indexOf(u8, reply, field) != null);
++        const wire = try metrics(srv, a);
++        try t.expect(std.mem.indexOf(u8, wire, "tensorfold:prompt_tokens_cached_total 0\n") != null);
++        try t.expect(std.mem.indexOf(u8, wire, "tensorfold:prefix_cache_queries_total") == null);
++        try t.expect(std.mem.indexOf(u8, wire, "tensorfold:kv_shard_") == null);
++    }
++}
++
++test "pair failure: Ergo fixed-window health and metrics read the same lane census, suppressing unavailable data" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var state: State = .{};
++    var rig: Rig = .{};
++    try rig.init(&state);
++    defer rig.deinit();
++    rig.host.info_.lanes = 2;
++    rig.host.info_.context_window = 262144;
++    rig.host.capacity = .{ .mode = .window };
++    const srv = try rig.server(null);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    try t.expect(std.mem.indexOf(u8, try health(srv, a), "pool_tokens") == null);
++    srv.load.attach(srv.engine);
++    const p = rig.host.load.producer.?;
++    const req: api.load_ledger.Requests = .{ .running = 1, .phases = .{ .prefilling = 1, .progress = 4096 } };
++    p.publish(req, null, .{ .mode = .window, .lanes_free = 1 });
++    const reply = try health(srv, a);
++    for ([_][]const u8{ "\"streams\":", "\"max\": 2", "\"prefilling\": 1", "\"decoding\": 0", "\"paused\": 0", "\"connections\": 1", "\"pool_mode\": \"window\"", "\"pool_tokens\": 524288", "\"pool_free_tokens\": 262144" }) |field|
++        try t.expect(std.mem.indexOf(u8, reply, field) != null);
++    const wire = try metrics(srv, a);
++    for ([_][]const u8{ "tensorfold:prefill_progress_tokens 4096\n", "tensorfold:requests_running 1\n", "tensorfold:window_capacity_positions 524288\n", "tensorfold:window_available_positions 262144\n" }) |line|
++        try t.expect(std.mem.indexOf(u8, wire, line) != null);
++    for ([_][]const u8{ "tensorfold:kv_shard_", "tensorfold:kv_pool_", "tensorfold:spill_", "tensorfold:device_memory_bytes " }) |field|
++        try t.expect(std.mem.indexOf(u8, wire, field) == null);
++    p.publish(.{ .running = 1, .phases = .{ .prefilling = 1, .progress = null } }, null, .{ .mode = .window, .lanes_free = 0 });
++    try t.expect(std.mem.indexOf(u8, try metrics(srv, a), "prefill_progress_tokens") == null);
++    try t.expect(std.mem.indexOf(u8, try health(srv, a), "pool_free_tokens") == null);
++    p.publish(.{ .running = 2, .phases = .{ .decoding = 1 } }, null, .{ .mode = .window, .lanes_free = 0 });
++    try t.expect(std.mem.indexOf(u8, try health(srv, a), "\"streams\"") == null);
++    p.publish(req, null, .{ .mode = .window, .lanes_free = 1 });
++    failure.note(&state, error.Unexpected);
++    try t.expect(std.mem.indexOf(u8, try metrics(srv, a), "window_capacity_positions") == null);
++    try t.expect(std.mem.indexOf(u8, try health(srv, a), "pool_tokens") == null);
++}
++
++fn cacheView(srv: *Server, a: std.mem.Allocator) !?@import("json").Value {
++    const wire = try health(srv, a);
++    const start = std.mem.indexOf(u8, wire, "\r\n\r\n") orelse return error.MissingHealth;
++    const body = (try @import("json").parse(a, wire[start + 4 ..])).ok;
++    return body.get("live").?.get("cache");
++}
++
++test "pair failure: Ergo cache accounting requires a proven retention-free ledger and conserves logical positions" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var state: State = .{};
++    var rig: Rig = .{};
++    try rig.init(&state);
++    defer rig.deinit();
++    rig.host.info_.lanes = 2;
++    rig.host.info_.context_window = 262144;
++    rig.host.capacity = .{ .mode = .window };
++    const srv = try rig.server(null);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    try t.expect(try cacheView(srv, a) == null);
++    srv.load.attach(srv.engine);
++    const cache = try cacheView(srv, a) orelse return error.MissingCache;
++    const epoch = try std.fmt.parseInt(u64, cache.strField("engine_epoch").?, 10);
++    try t.expect(epoch > 0 and cache.get("observed_unix_ns").?.int64().? >= epoch);
++    try t.expect(cache.get("consistent").?.bool);
++    try t.expect(!cache.get("prompt_state").?.get("enabled").?.bool);
++    try t.expectEqual(524288, cache.get("pool").?.get("unclaimed_positions").?.int64().?);
++    const p = rig.host.load.producer.?;
++    var phase = srv.load.read().requests.?.phases.?;
++    for ([_]u32{ 1, 2 }) |active| {
++        phase.decoding = active;
++        p.publish(.{ .running = active, .phases = phase }, .{}, .{ .mode = .window, .lanes_free = 2 - active });
++        const pool = (try cacheView(srv, a)).?.get("pool").?;
++        try t.expectEqual(262144 * active, pool.get("active_reserved_positions").?.int64().?);
++        var sum: i64 = 0;
++        for ([_][]const u8{ "active_reserved_positions", "retained_prefix_positions", "retained_growth_positions", "unclaimed_positions" }) |key|
++            sum += pool.get(key).?.int64().?;
++        try t.expectEqual(524288, sum);
++        try t.expectEqual(sum, pool.get("capacity_positions").?.int64().?);
++    }
++    srv.info.folded_memory = true;
++    try t.expect(try cacheView(srv, a) == null);
++    srv.info.folded_memory = false;
++    phase.retention_disabled = false;
++    p.publish(.{ .running = 2, .phases = phase }, .{}, .{ .mode = .window, .lanes_free = 0 });
++    try t.expect(try cacheView(srv, a) == null);
++    phase.retention_disabled = true;
++    p.publish(.{ .running = 2, .phases = phase }, .{}, .{ .mode = .window, .lanes_free = 0 });
++    srv.info.idle_prefix = true;
++    try t.expect(try cacheView(srv, a) == null);
++    srv.info.idle_prefix = false;
++    srv.info.prompt_cache = true;
++    try t.expect(try cacheView(srv, a) == null);
++    srv.info.prompt_cache = false;
++    srv.metrics.note(t.io, 80, 46, 8, 0, 0, 7, 3, 0.25, 2.75, 0.25, null);
++    try t.expect(try cacheView(srv, a) == null);
++    srv.info.idle_prefix = true;
++    const wire = try metrics(srv, a);
++    try t.expect(std.mem.indexOf(u8, wire, "tensorfold:prompt_tokens_cached_total 46\n") != null);
++    try t.expect(std.mem.indexOf(u8, wire, "tensorfold:prefix_cache_hits_total 46\n") != null);
++    try t.expect(std.mem.indexOf(u8, wire, "tensorfold:prefix_cache_queries_total 80\n") != null);
++}
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -10,6 +10,8 @@
+ const Server = @import("server.zig").Server;
+ const Conn = @import("http_conn.zig").Conn;
+ const Metrics = @import("metrics.zig").Metrics;
++const reply_text = @import("reply_text.zig");
++const ergo = @import("ergo_telemetry.zig");
+ const stats_snapshot = @import("stats_snapshot.zig");
+ const Value = json.Value;
+ const Allocator = std.mem.Allocator;
+@@ -72,7 +74,21 @@
+         if (mem.limit) |limit| try memory.put(a, "limit", try json.intValue(a, limit));
+     }
+     try o.put(a, "memory", .{ .object = memory });
+-    try o.put(a, "live", try live.snapshot(a, status));
++    var cache: ?Value = null;
++    if (status.healthy and reply_text.isErgo(srv.markers)) {
++        const snap = srv.load.read();
++        if (!snap.parked) {
++            ledgerCounts(&status, snap);
++            const counts = srv.metrics.totals(srv.io);
++            const view = ergo.windows(snap, info_early);
++            try ergo.health(a, o, counts, view);
++            if (srv.idle_manager == null and counts.cached == 0 and status.prompt_cache == null and status.disk == null and status.fsr == null)
++                cache = try ergo.cacheView(a, srv.io, srv.load.start_ns, view, snap, info_early);
++        }
++    }
++    const current = try live.snapshot(a, status);
++    if (cache) |body| try current.object.put(a, "cache", body);
++    try o.put(a, "live", current);
+     const ident = srv.config.identity;
+     for ([_][2][]const u8{
+         .{ "version", ident.version },
+@@ -202,7 +218,7 @@
+         // parked: no engine holds counters; the HTTP and process families still render
+         if (liveRead(snap, status)) {
+             ledgerCounts(&status, snap);
+-            srv.metrics.render(srv.io, &out.writer, status, streams[0..@min(status.streams, streams.len)], info, memory, info.context_window) catch return;
++            srv.metrics.renderLive(srv.io, &out.writer, status, streams[0..@min(status.streams, streams.len)], info, memory, info.context_window, if (reply_text.isErgo(srv.markers)) snap else null) catch return;
+         } else srv.metrics.renderParked(srv.io, &out.writer, parkedView(snap, status, stub)) catch return;
+         @import("peer_metrics.zig").write(&out.writer, status) catch return; // a failed pair is unhealthy: either body
+     } else {
+@@ -211,7 +227,7 @@
+         srv.engine.status(&status, &streams);
+         if (liveRead(snap, status)) {
+             ledgerCounts(&status, snap);
+-            srv.metrics.render(srv.io, &out.writer, status, streams[0..@min(status.streams, streams.len)], srv.info, srv.engine.memory(false), srv.info.context_window) catch return;
++            srv.metrics.renderLive(srv.io, &out.writer, status, streams[0..@min(status.streams, streams.len)], srv.info, srv.engine.memory(false), srv.info.context_window, if (reply_text.isErgo(srv.markers)) snap else null) catch return;
+         } else srv.metrics.renderParked(srv.io, &out.writer, parkedView(snap, status, false)) catch return;
+         @import("peer_metrics.zig").write(&out.writer, status) catch return;
+     }

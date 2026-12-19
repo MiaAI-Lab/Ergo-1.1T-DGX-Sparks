@@ -1,0 +1,88 @@
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -80,12 +80,29 @@
+     lt: cuda.cublaslt.Library,
+     workspace: u64,
+     plans: std.AutoHashMapUnmanaged([3]u64, cuda.cublaslt.Linear) = .empty,
++    rank: usize,
++    diag: bool,
+     const ws_bytes: usize = 32 << 20;
+
+-    fn init(gpa: std.mem.Allocator, arena: *load_.Arena) !Gemms {
++    fn init(gpa: std.mem.Allocator, arena: *load_.Arena, rank: usize) !Gemms {
+         var lt = try cuda.cublaslt.Library.open();
+         errdefer lt.close();
+-        return .{ .gpa = gpa, .lt = lt, .workspace = try arena.alloc(ws_bytes) };
++        return .{
++            .gpa = gpa,
++            .lt = lt,
++            .workspace = try arena.alloc(ws_bytes),
++            .rank = rank,
++            .diag = envUsizeDefault("TF_ERGO_GEMM_DIAG", 0) == 1,
++        };
++    }
++
++    // A reported CUDA error can be asynchronous. Keep the original error and
++    // TP ordering, without a synchronization, retry, or dump of device data.
++    fn failed(g: *const Gemms, stage: enum { cache, plan, execute }, rows: usize, n: usize, k: usize, input: cuda.cublaslt.DataType, out: cuda.cublaslt.DataType, cached: bool, err: anyerror) void {
++        if (!g.diag) return;
++        std.log.err("[ergo-gemm] rank={d} stage={s} rows={d} n={d} k={d} in={s} out={s} plan_cached={} error={s}", .{
++            g.rank, @tagName(stage), rows, n, k, @tagName(input), @tagName(out), cached, @errorName(err),
++        });
+     }
+
+     fn deinit(g: *Gemms) void {
+@@ -97,26 +114,40 @@
+
+     pub fn run(g: *Gemms, s: Stream, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize, out: cuda.cublaslt.DataType) !void {
+         const key = [3]u64{ rows, n, k | (@as(u64, @intCast(@backingInt(out))) << 40) };
+-        const got = try g.plans.getOrPut(g.gpa, key);
++        const got = g.plans.getOrPut(g.gpa, key) catch |e| {
++            g.failed(.cache, rows, n, k, .bf16, out, false, e);
++            return e;
++        };
+         if (!got.found_existing) {
+             got.value_ptr.* = cuda.cublaslt.Linear.initEpilogue(&g.lt, rows, n, k, out, ws_bytes, .none) catch |e| {
+                 g.plans.removeByPtr(got.key_ptr);
++                g.failed(.plan, rows, n, k, .bf16, out, false, e);
+                 return e;
+             };
+         }
+-        try got.value_ptr.run(x, w, y, g.workspace, ws_bytes, s.handle);
++        got.value_ptr.run(x, w, y, g.workspace, ws_bytes, s.handle) catch |e| {
++            g.failed(.execute, rows, n, k, .bf16, out, got.found_existing, e);
++            return e;
++        };
+     }
+
+     pub fn runInt8(g: *Gemms, s: Stream, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize) !void {
+         const key = [3]u64{ rows, n, k | (@as(u64, 99) << 40) };
+-        const got = try g.plans.getOrPut(g.gpa, key);
++        const got = g.plans.getOrPut(g.gpa, key) catch |e| {
++            g.failed(.cache, rows, n, k, .i8, .i32, false, e);
++            return e;
++        };
+         if (!got.found_existing) {
+             got.value_ptr.* = cuda.cublaslt.Linear.initInt8(&g.lt, rows, n, k, ws_bytes) catch |e| {
+                 g.plans.removeByPtr(got.key_ptr);
++                g.failed(.plan, rows, n, k, .i8, .i32, false, e);
+                 return e;
+             };
+         }
+-        try got.value_ptr.run(x, w, y, g.workspace, ws_bytes, s.handle);
++        got.value_ptr.run(x, w, y, g.workspace, ws_bytes, s.handle) catch |e| {
++            g.failed(.execute, rows, n, k, .i8, .i32, got.found_existing, e);
++            return e;
++        };
+     }
+ };
+
+@@ -618,7 +649,7 @@
+         m.pf_uniq_count = 0;
+         m.dr = null;
+
+-        m.gemms = try Gemms.init(gpa, &m.arena);
++        m.gemms = try Gemms.init(gpa, &m.arena, w.rank);
+         errdefer m.gemms.deinit();
+
+         m.exl3_ex = try cuda.exl3_experts.Experts.load(d);

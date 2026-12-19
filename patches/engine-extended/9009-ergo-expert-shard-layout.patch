@@ -1,0 +1,77 @@
+--- a/zig/src/families/ergo/load.zig
++++ b/zig/src/families/ergo/load.zig
+@@ -134,6 +134,7 @@
+     world: usize,
+     dense_q8: bool = true,
+     tp4_hstripe: bool = false,
++    prefill_fp8_exl3: bool = true,
+     tok_emb: u64 = 0,
+     norm: u64 = 0,
+     lm_head: DenseMat = .{},
+@@ -166,7 +167,15 @@
+ }
+
+ fn wantTp4Hstripe() bool {
+-    const v = std.c.getenv("TF_ERGO_TP4_HSTRIPE") orelse return true;
++    return enabledDefault("TF_ERGO_TP4_HSTRIPE");
++}
++
++fn stripePrecision(up: anytype, dn: anytype) bool {
++    return (up == 4 or up == 5 or up == 6) and (dn == 5 or dn == 6);
++}
++
++fn enabledDefault(name: [*:0]const u8) bool {
++    const v = std.c.getenv(name) orelse return true;
+     const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+     if (s.len == 0) return true;
+     return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "false"));
+@@ -501,7 +510,15 @@
+         L.* = .{ .is_local = cfg.isLocalLayer(li), .is_moe = cfg.isMoeLayer(li) };
+     }
+
+-    const tp4_hstripe = view.moe_tp4 and world == 4 and (cfg.hidden_size % 512 == 0) and wantTp4Hstripe();
++    // Choose the shard axis before staging any weights. The ordinary tiled
++    // projection consumes local K and writes all H columns. Only the FP8
++    // stripe kernels gather K and produce H/4. Both modes retain TP=4.
++    const prefill_fp8_exl3 = enabledDefault("TF_ERGO_PREFILL_FP8_EXL3");
++    const stripe_requested = view.moe_tp4 and world == 4 and (cfg.hidden_size % 512 == 0) and wantTp4Hstripe();
++    const tp4_hstripe = stripe_requested and prefill_fp8_exl3 and stripePrecision(cfg.up_k2, cfg.down_k2);
++    if (stripe_requested and !tp4_hstripe) {
++        std.log.warn("[ergo-layout] using full-width TP4 down projection (FP8 EXL3={}, declared K2={d}/{d})", .{ prefill_fp8_exl3, cfg.up_k2, cfg.down_k2 });
++    }
+     var w: Weights = .{
+         .cfg = cfg,
+         .view = view,
+@@ -509,6 +526,7 @@
+         .world = world,
+         .dense_q8 = use_q8,
+         .tp4_hstripe = tp4_hstripe,
++        .prefill_fp8_exl3 = prefill_fp8_exl3,
+         .layers = layers,
+         .arena = .{ .d = d, .gpa = gpa },
+         .gpa = gpa,
+@@ -896,6 +914,13 @@
+                 if (st.up_k2[el] != u_up) u_up = 0;
+                 if (st.dn_k2[el] != u_dn) u_dn = 0;
+             }
++            // Mixed widths would bypass tiled routing and use decode-sized
++            // scratch for an arbitrary prompt. Never trust config over weights.
++            if (u_up == 0 or u_dn == 0) return error.MixedExpertPrecision;
++            if (tp4_hstripe and !stripePrecision(u_up, u_dn)) {
++                std.log.err("[ergo-layout] incompatible Hstripe K2={d}/{d}, reload with TF_ERGO_TP4_HSTRIPE=0", .{ u_up, u_dn });
++                return error.IncompatibleHstripePrecision;
++            }
+             try notePrecision(&fast_up, u_up);
+             try notePrecision(&fast_dn, u_dn);
+             L.experts = .{
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -710,7 +710,7 @@
+         m.prefill_fused_s8 = envBoolDefault("TF_ERGO_FUSED_S8", true);
+         m.prefill_fp8_qk = envBoolDefault("TF_ERGO_PREFILL_FP8_QK", true);
+         m.prefill_fp8_pv = envBoolDefault("TF_ERGO_PREFILL_FP8_PV", false);
+-        m.prefill_fp8_exl3 = envBoolDefault("TF_ERGO_PREFILL_FP8_EXL3", true);
++        m.prefill_fp8_exl3 = w.prefill_fp8_exl3;
+         m.prefill_w8a8_qkv = envBoolDefault("TF_ERGO_PREFILL_W8A8_QKV", true);
+         m.sharded_sample_zero_unpack = envBoolDefault("TF_ERGO_SHARDED_SAMPLE_ZERO_UNPACK", true);
+         m.sharded_sample_dist = envBoolDefault("TF_ERGO_SHARDED_SAMPLE_DIST", true);

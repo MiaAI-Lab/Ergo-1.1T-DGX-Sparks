@@ -1,0 +1,201 @@
+--- /dev/null
++++ b/zig/src/server/ergo_answer_room.zig
+@@ -0,0 +1,52 @@
++//! Explicit operator policy for plain thinking turns. The close token counts
++//! toward the budget. Never enlarge the caller's total or synthesize an answer.
++const std = @import("std");
++
++pub fn parse(raw: ?[]const u8) !u32 {
++    const text = raw orelse return 0;
++    if (text.len == 0) return error.InvalidErgoAnswerRoom;
++    for (text) |b| if (!std.ascii.isDigit(b)) return error.InvalidErgoAnswerRoom;
++    return std.fmt.parseInt(u32, text, 10) catch return error.InvalidErgoAnswerRoom;
++}
++
++pub fn validate(room: u32, ergo: bool, supported: bool, conflict: bool) !void {
++    if (room > 0 and (!ergo or !supported or conflict)) return error.InvalidErgoAnswerRoom;
++}
++
++pub fn cap(room: u32, total: u32) u32 {
++    // Leave at least half for reasoning including the close marker. A single
++    // output token cannot hold both a close marker and a visible reply.
++    if (room == 0 or total < 2) return 0;
++    return total - @min(room, total / 2);
++}
++
++test "Ergo answer room uses strict decimal and rejects incompatible profiles" {
++    const t = std.testing;
++    try t.expectEqual(0, try parse(null));
++    try t.expectEqual(0, try parse("0"));
++    try t.expectEqual(64, try parse("64"));
++    try t.expectEqual(std.math.maxInt(u32), try parse("4294967295"));
++    for ([_][]const u8{ "-1", "+64", "4_0", " 6", "", "true", "4294967296" }) |raw|
++        try t.expectError(error.InvalidErgoAnswerRoom, parse(raw));
++    try validate(0, false, false, true);
++    try validate(64, true, true, false);
++    try t.expectError(error.InvalidErgoAnswerRoom, validate(64, false, true, false));
++    try t.expectError(error.InvalidErgoAnswerRoom, validate(64, true, false, false));
++    try t.expectError(error.InvalidErgoAnswerRoom, validate(64, true, true, true));
++}
++
++test "Ergo budget counts the one-token close, preserves total and leaves space" {
++    const t = std.testing;
++    try t.expectEqual(0, cap(0, 768));
++    try t.expectEqual(0, cap(64, 0));
++    try t.expectEqual(0, cap(64, 1));
++    try t.expectEqual(1, cap(64, 2));
++    try t.expectEqual(704, cap(64, 768));
++    try t.expectEqual(4032, cap(64, 4096));
++    for (1..4097) |n| {
++        const m: u32 = @intCast(n);
++        const c = cap(std.math.maxInt(u32), m);
++        try t.expect(c <= m);
++        try t.expectEqual(@as(u32, if (m == 1) 0 else m - m / 2), c);
++    }
++}
+--- a/zig/src/server/server_config.zig
++++ b/zig/src/server/server_config.zig
+@@ -25,6 +25,8 @@
+     enable_thinking: bool = true,
+     reasoning_effort: ?[]const u8 = null,
+     thinking_budget: i64 = 0,
++    /// Maximum answer space within the existing cap for plain Ergo thinking.
++    ergo_answer_room: u32 = 0,
+     /// With thinking on, reply tokens the reasoning may use beyond the request's max_tokens (0: none).
+     thinking_reserve: i64 = 0,
+     loop_guard: bool = false,
+--- a/zig/src/server/serve.zig
++++ b/zig/src/server/serve.zig
+@@ -218,6 +218,10 @@
+         .enable_thinking = args.thinking,
+         .reasoning_effort = args.reasoning_effort,
+         .thinking_budget = args.thinking_budget,
++        .ergo_answer_room = @import("ergo_answer_room.zig").parse(env(s, "TF_ERGO_ANSWER_ROOM")) catch {
++            std.debug.print("tensorfold: TF_ERGO_ANSWER_ROOM expects a decimal u32\n", .{});
++            return 1;
++        },
+         .thinking_reserve = args.thinking_reserve,
+         .loop_guard = args.loop_guard or args.loop_guard_stop,
+         .loop_stop = args.loop_guard_stop,
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -148,6 +148,7 @@
+         try @import("input_types.zig").start(srv); // the video decoder and the audio locator's token
+         try @import("speech_voices.zig").start(srv, gpa, io, config);
+         if (!srv.info.capability(.text_generation)) {
++            if (config.ergo_answer_room != 0) return error.InvalidErgoAnswerRoom;
+             if (config.cortheon) return error.CortheonRequiresTextGeneration;
+             return srv;
+         }
+@@ -214,6 +215,15 @@
+             const trail = try text.encode(a, "\n\n", false);
+             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
+             srv.think_close_end = end;
++        }
++        if (config.ergo_answer_room > 0) {
++            try @import("ergo_answer_room.zig").validate(
++                config.ergo_answer_room,
++                reply_text.isErgo(srv.markers),
++                srv.info.capability(.reasoning) and srv.info.capability(.thinking_budget) and srv.think_close.len == 1 and srv.think_close_end != null,
++                config.thinking_budget != 0 or config.thinking_reserve != 0,
++            );
++            log.line("ergo plain thinking: up to {d} answer tokens inside output cap", .{config.ergo_answer_room});
+         }
+         // the header a memory prompt strips, encoded only where the engine serves learning
+         if (srv.info.folded_memory) srv.empty_system_prefix = text.encode(a, "<|im_start|>system\n<|im_end|>\n", false) catch &.{};
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -351,8 +351,15 @@
+         request.ergo_auto_draft = false;
+     }
+     if (reasoning) {
+-        const budget_field = f.get("thinking_budget");
+-        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
++        const budget_field = f.field("thinking_budget");
++        const plain = thinking and !input.prefill and !input.own and input.tools.len == 0 and
++            request.structure == null and request.call == null;
++        const budget: i64 = if (budget_field == null and plain and srv.config.ergo_answer_room != 0)
++            @import("ergo_answer_room.zig").cap(srv.config.ergo_answer_room, request.max_tokens)
++        else if (budget_field != null and budget_field.?.truthy())
++            budget_field.?.int64() orelse 0
++        else
++            srv.config.thinking_budget;
+         if (budget > 0 and !srv.info.capability(.thinking_budget))
+             return cx.refuse("thinking_budget is not supported by this native engine");
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+--- a/zig/src/server/witness_parts.zig
++++ b/zig/src/server/witness_parts.zig
+@@ -129,6 +129,8 @@
+         field(&h, if (v) |x| try json.stringify(a, x, .{}) else "none");
+     field(&h, text.templateSource());
+     field(&h, std.mem.sliceAsBytes(text.eosIds()));
++    if (config.ergo_answer_room != 0)
++        field(&h, try std.fmt.bufPrint(&buf, "ergo_answer_room={d}", .{config.ergo_answer_room}));
+     if (config.confidential) field(&h, "confidential"); // only when on, so every digest without it stays the same
+     return h.finalResult();
+ }
+--- a/zig/src/server/responses_owner_test.zig
++++ b/zig/src/server/responses_owner_test.zig
+@@ -24,6 +24,9 @@
+     submitted: usize = 0,
+     observed_draft: ?bool = null,
+     observed_auto: ?bool = null,
++    observed_max: u32 = 0,
++    observed_budget: u32 = 0,
++    observed_end: ?u32 = null,
+
+     fn init(f: *Fixture, keys: []const []const u8) !void {
+         var why: []const u8 = "";
+@@ -63,6 +66,9 @@
+         f.submitted += 1;
+         f.observed_draft = req.drafts;
+         f.observed_auto = req.ergo_auto_draft;
++        f.observed_max = req.max_tokens;
++        f.observed_budget = req.think_budget;
++        f.observed_end = req.think_end;
+         sink.event(sink.ctx, rid, &.{ .prefilled = 0 });
+         sink.event(sink.ctx, rid, &.{ .tokens = &.{ 'o', 'k' } });
+         if (f.probe) {
+@@ -408,3 +414,42 @@
+         try t.expectEqual(before + 2, f.submitted);
+     }
+ }
++
++test "Responses owner: optional Ergo answer room stays inside requested output cap" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Fixture = undefined;
++    try f.init(&.{});
++    defer f.deinit();
++    f.srv.markers = @import("reply_text.zig").ergo_markers;
++    f.srv.config.enable_thinking = true;
++    f.srv.info.context_window = 8192;
++    f.srv.info.thinking_budget = true;
++    f.srv.think_close = &.{9};
++    f.srv.think_close_end = 9;
++    const Case = struct { u32, u32, []const u8, u32 };
++    for ([_]Case{
++        .{ 0, 768, "", 0 },
++        .{ 64, 768, "", 704 },
++        .{ 64, 768, ",\"thinking_budget\":null", 704 },
++        .{ 64, 4096, ",\"stream\":true", 4032 },
++        .{ 64, 16, "", 8 },
++        .{ 64, 1, "", 0 },
++        .{ 64, 768, ",\"thinking_budget\":750", 750 },
++        .{ 64, 768, ",\"thinking_budget\":0", 0 },
++        .{ 64, 768, ",\"chat_template_kwargs\":{\"enable_thinking\":false}", 0 },
++    }) |case| {
++        const before = f.submitted;
++        f.srv.config.ergo_answer_room = case[0];
++        const body = try std.fmt.allocPrint(a, "{{{s},\"max_tokens\":{d}{s}}}", .{ ergo_chat, case[1], case[2] });
++        try t.expectEqual(@as(u16, 200), (try f.http(a, "POST", "/v1/chat/completions", null, body)).status);
++        try t.expectEqual(before + 1, f.submitted);
++        try t.expectEqual(case[3], f.observed_budget);
++        try t.expectEqual(case[1], f.observed_max);
++        try t.expectEqual(if (case[3] > 0) @as(?u32, 9) else null, f.observed_end);
++    }
++    const raw = "{\"prompt\":\"raw\",\"max_tokens\":128}";
++    try t.expectEqual(@as(u16, 200), (try f.http(a, "POST", "/v1/completions", null, raw)).status);
++    try t.expectEqual(0, f.observed_budget);
++}

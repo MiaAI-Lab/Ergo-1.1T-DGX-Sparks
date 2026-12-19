@@ -1,0 +1,54 @@
+--- a/zig/src/families/ergo/load.zig
++++ b/zig/src/families/ergo/load.zig
+@@ -515,7 +515,7 @@
+     // stripe kernels gather K and produce H/4. Both modes retain TP=4.
+     const prefill_fp8_exl3 = enabledDefault("TF_ERGO_PREFILL_FP8_EXL3");
+     const stripe_requested = view.moe_tp4 and world == 4 and (cfg.hidden_size % 512 == 0) and wantTp4Hstripe();
+-    const tp4_hstripe = stripe_requested and prefill_fp8_exl3 and stripePrecision(cfg.up_k2, cfg.down_k2);
++    const tp4_hstripe = stripe_requested and cfg.hidden_size % 1024 == 0 and prefill_fp8_exl3 and stripePrecision(cfg.up_k2, cfg.down_k2);
+     if (stripe_requested and !tp4_hstripe) {
+         std.log.warn("[ergo-layout] using full-width TP4 down projection (FP8 EXL3={}, declared K2={d}/{d})", .{ prefill_fp8_exl3, cfg.up_k2, cfg.down_k2 });
+     }
+@@ -532,6 +532,10 @@
+         .gpa = gpa,
+     };
+     errdefer w.deinit();
++
++    // A full-width TP4 fallback uses I/256 and H/256 tiles. Its kernels
++    // have no masked final tile. Striped down also needs a whole H/4 tile.
++    if (view.moe_tp4 and !tp4_hstripe and (view.local_moe_inter % 256 != 0 or cfg.hidden_size % 256 != 0)) return error.UnsupportedTp4Tile;
+
+     var inv_host: [64]f32 = undefined;
+     for (&inv_host, 0..) |*v, i| v.* = config.invFreq(i, cfg.head_dim, cfg.rope_theta);
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -591,6 +591,7 @@
+     context: usize,
+     slots: usize,
+     kv_bytes: usize = 0,
++    tp4_rs_rows: usize,
+     kv5: bool = true,
+     q5_qhoist: bool = true,
+     rot_in_par: bool = true,
+@@ -1113,6 +1114,10 @@
+         m.kv_bytes = m.arena.total - kv_before;
+
+         const max_act = @max(v.dense_inter, v.shared_inter);
++        // The full-width TP4 path reuses ffn_act for eight BF16 inputs and
++        // two outputs per row. Bound both slices once, before graph capture.
++        m.tp4_rs_rows = @min(@as(usize, 384), MAX_ROWS * max_act / (10 * H));
++        if (v.moe_tp4 and !w.tp4_hstripe and m.tp4_rs_rows == 0) return error.InsufficientTp4Scratch;
+         const max_partial_bytes = @max(MAX_ROWS * H * 4, MAX_DECODE_ROWS * v.local_vocab * 4);
+         const max_recv_bytes = @max(max_partial_bytes, @max(w.world * m.roce_max_bytes, w.world * MAX_DECODE_ROWS * v.local_vocab * 2));
+         var all_shared_in = true;
+@@ -2378,9 +2383,7 @@
+         const H = m.w.cfg.hidden_size;
+         const top_k = m.w.cfg.top_k;
+         const eps = m.w.cfg.rms_eps;
+-        // Reuse dead m.b.ffn_act (64 MiB): 384 rows -> 48 MiB packed send + 12 MiB reduced owned quarter = 60 MiB <= 64 MiB!
+-        // Explicit `: usize` prevents Zig 0.17 narrowed u9 range type from overflowing `cr * 8` and `cr * 2`!
+-        const max_chunk: usize = 384;
++        const max_chunk: usize = m.tp4_rs_rows;
+         var r_off: usize = 0;
+         while (r_off < rows) {
+             const cr: usize = @min(max_chunk, rows - r_off);

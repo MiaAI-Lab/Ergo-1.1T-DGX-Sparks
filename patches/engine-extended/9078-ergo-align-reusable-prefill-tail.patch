@@ -1,0 +1,65 @@
+--- a/zig/src/families/ergo/slot_prefix.zig
++++ b/zig/src/families/ergo/slot_prefix.zig
+@@ -29,7 +29,7 @@
+ fn schedule(c: *const Cache, s: anytype, n: usize) Tail {
+     if (!s.ergo_plain_reference) return .standard;
+     const greedy = s.sampling == null or s.sampling.?.temperature <= 0;
+-    return if (greedy and (s.grammar == null or c.alignMasked(n))) .plain_split else .plain_full;
++    return if (greedy and (s.grammar == null or c.alignTail(n))) .plain_split else .plain_full;
+ }
+
+ const Entry = struct {
+@@ -182,8 +182,9 @@
+     }
+
+     // whole_below is set only when the combined prefill path is present.
+-    // Use the same predicate for cache admission, lookup and row planning.
+-    pub fn alignMasked(c: *const Cache, n: usize) bool {
++    // A full hit leaves one row to compute. Use the same final chunk on
++    // a cold fill, even if this request opts out of draft proposals.
++    pub fn alignTail(c: *const Cache, n: usize) bool {
+         return c.draft_ring != 0 and c.whole_below != 0 and n >= c.whole_below;
+     }
+
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -1003,11 +1003,12 @@
+         // Keep the final prefill shape independent of a full cache hit.
+         // DSpark needs the prefill path for its own KV, even with draft=false.
+         const tail = @import("prompt_tail.zig");
+-        // In combined mode, reserve the same final row for long greedy
+-        // plain chats. A constrained last row still uses promptMasked,
+-        // including on a full prefix hit. Never use this for promptSingle.
+-        const align_masked = l.e.dr != null and l.prefixes.alignMasked(ids.len);
+-        const eligible = tail.reusablePrompt(l.prefixes.enabled, ids.len, greedy, s.grammar != null and !align_masked, prefix.eligible(s));
++        // A one-row replay and a multi-row terminal prefill can select
++        // different kernels. Match the row shape for every reusable mode,
++        // retaining the short greedy plain path below the whole-fill cutoff.
++        const shareable = prefix.eligible(s);
++        const eligible = tail.reusablePrompt(l.prefixes.enabled, ids.len, greedy, s.grammar != null, shareable);
++        const align_long = l.prefixes.enabled and shareable and l.prefixes.alignTail(ids.len);
+         const remaining = ids.len - at;
+         const replay = l.single_replay and l.prefixes.enabled and s.cached > 0 and
+             at == s.cached and remaining == 1;
+@@ -1015,7 +1016,8 @@
+             .remaining = remaining,
+             .cap = cap,
+             .align_decode = l.single_replay and eligible and s.grammar == null,
+-            .align_prompt = tail.combined(l.e.dr != null, s.ergo_plain_reference, eligible),
++            .align_prompt = (l.e.dr != null and align_long) or
++                tail.combined(l.e.dr != null, s.ergo_plain_reference, eligible),
+             .replay = replay,
+         });
+         const n = step.n;
+@@ -2475,8 +2477,10 @@
+     // Complete the startup-only reverse frame before any snapshot receipt.
+     try e.rankCensus();
+     if (tc.rank == 0) {
+-        if (own.l.prefixes.enabled and own.e.dr != null)
++        if (own.l.prefixes.enabled and own.e.dr != null) {
+             std.log.info("ergo prefix: separate_plain=1 whole_below={d}", .{own.l.prefixes.whole_below});
++            std.log.info("ergo prefix: aligned_reusable_tail=1", .{});
++        }
+         std.log.info("ergo tp4 v5 reuse={d} snapshot={d} hint={d} single={d} draft={d} confirmed", .{
+             @intFromBool(own.l.prefixes.enabled), @intFromBool(own.l.prefixes.snapshots),
+             @intFromBool(own.l.backend().vtable.prefix_hint != null), @intFromBool(own.l.single_replay), @intFromBool(own.e.dr != null),

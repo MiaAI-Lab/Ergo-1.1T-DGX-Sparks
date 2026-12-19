@@ -1,0 +1,330 @@
+--- a/zig/src/families/ergo/config.zig
++++ b/zig/src/families/ergo/config.zig
+@@ -66,6 +66,10 @@
+         if (self.num_heads % world != 0 or self.num_kv_heads % world != 0) return error.BadWorld;
+         if (self.first_dense_inter % world != 0 or self.shared_inter % world != 0) return error.BadWorld;
+         if (self.num_experts % world != 0 or self.vocab_size % world != 0) return error.BadWorld;
++        // uploadExl3Dense launches K/128 and N/128 blocks without a tail kernel.
++        for ([_]usize{ self.first_dense_inter, self.shared_inter, self.vocab_size }) |size| {
++            if (size == 0 or (size / world) % 128 != 0) return error.BadWorld;
++        }
+         const use_tp4 = want_moe_tp4 and world == 4 and self.top_k == 8 and (self.moe_inter % (world * 128) == 0);
+         return .{
+             .world = world,
+@@ -89,7 +93,9 @@
+         const mt = o.get("model_type") orelse return error.InvalidErgoConfig;
+         if (mt != .string or !std.mem.eql(u8, mt.string, "ergo")) return error.NotErgo;
+
+-        var cfg: Config = .{
++        try checkSemantics(o);
++        const bits = try parseQuant(o);
++        const cfg: Config = .{
+             .num_layers = try reqInt(o, "num_hidden_layers"),
+             .hidden_size = try reqInt(o, "hidden_size"),
+             .vocab_size = try reqInt(o, "vocab_size"),
+@@ -105,34 +111,31 @@
+             .top_k = try reqInt(o, "num_experts_per_tok"),
+             .moe_inter = try reqInt(o, "moe_intermediate_size"),
+             .shared_inter = try reqInt(o, "shared_intermediate_size"),
+-            .rope_theta = try reqFloat(o, "rope_theta"),
+-            .rms_eps = @floatCast(try reqFloat(o, "rms_norm_eps")),
+-            .global_attention_scale = optFloat(o, "global_attention_scale"),
+-            .routed_scaling_factor = @floatCast(try reqFloat(o, "moe_routed_scaling_factor")),
++            .rope_theta = try positiveScale(o, "rope_theta"),
++            .rms_eps = try positiveScale(o, "rms_norm_eps"),
++            .global_attention_scale = if ((o.get("global_attention_scale") orelse std.json.Value.null) == .null)
++                null
++            else
++                try positiveScale(o, "global_attention_scale"),
++            .routed_scaling_factor = try positiveScale(o, "moe_routed_scaling_factor"),
++            .up_k2 = bits.up,
++            .down_k2 = bits.down,
+         };
+-
++        try cfg.validate();
++        return cfg;
++    }
++
++    fn validate(cfg: Config) !void {
+         if (cfg.head_dim != 128) return error.UnsupportedHeadDim;
+-        if (cfg.hidden_size % 128 != 0 or cfg.hidden_size > 8192) return error.UnsupportedHiddenSize;
+-        if (cfg.moe_inter % 128 != 0) return error.UnsupportedMoeInter;
+-        if (cfg.num_experts > 256 or cfg.top_k > 32) return error.UnsupportedExperts;
+-
+-        if (o.get("quantization_config")) |qv| {
+-            if (qv != .object) return error.InvalidQuantConfig;
+-            const qo = qv.object;
+-            const qm = qo.get("quant_method") orelse return error.NotExl3;
+-            if (qm != .string or !std.mem.eql(u8, qm.string, "exl3")) return error.NotExl3;
+-            if (qo.get("codebook")) |cb| {
+-                if (cb != .string or !std.mem.eql(u8, cb.string, "mul1")) return error.UnsupportedCodebook;
+-            }
+-            if (qo.get("bits_per_projection")) |bpp| {
+-                if (bpp == .object) {
+-                    if (optFloat(bpp.object, "up_proj")) |u| cfg.up_k2 = @intFromFloat(@round(u * 2.0));
+-                    if (optFloat(bpp.object, "down_proj")) |d| cfg.down_k2 = @intFromFloat(@round(d * 2.0));
+-                }
+-            }
+-        } else return error.NotExl3;
+-
+-        return cfg;
++        if (cfg.hidden_size == 0 or cfg.hidden_size % 128 != 0 or cfg.hidden_size > 8192) return error.UnsupportedHiddenSize;
++        // Every attention kernel indexes a fixed group of eight Q heads per KV head.
++        if (cfg.num_heads != cfg.hidden_size / cfg.head_dim or
++            cfg.num_heads % 8 != 0 or cfg.num_heads / 8 != cfg.num_kv_heads) return error.UnsupportedGqa;
++        if (cfg.moe_inter == 0 or cfg.moe_inter % 128 != 0) return error.UnsupportedMoeInter;
++        // Even the generic router has only eight shared slots per warp.
++        if (cfg.num_experts > 256 or cfg.top_k == 0 or cfg.top_k > 8 or cfg.top_k > cfg.num_experts)
++            return error.UnsupportedExperts;
++        if (cfg.global_every == 0 or cfg.max_position == 0 or cfg.rope_theta < 1) return error.InvalidErgoConfig;
+     }
+ };
+
+@@ -150,26 +153,69 @@
+
+ fn reqInt(o: std.json.ObjectMap, key: []const u8) !usize {
+     const v = o.get(key) orelse return error.InvalidErgoConfig;
+-    if (v != .integer or v.integer < 0) return error.InvalidErgoConfig;
++    // Kernel dimensions and positions are signed int arguments.
++    if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(i32)) return error.InvalidErgoConfig;
+     return @intCast(v.integer);
+ }
+
+-fn reqFloat(o: std.json.ObjectMap, key: []const u8) !f64 {
++fn positiveScale(o: std.json.ObjectMap, key: []const u8) !f32 {
+     const v = o.get(key) orelse return error.InvalidErgoConfig;
+-    return switch (v) {
++    const scale: f32 = switch (v) {
++        .float => |f| @floatCast(f),
++        .integer => |i| @floatFromInt(i),
++        else => return error.InvalidErgoConfig,
++    };
++    if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidErgoConfig;
++    return scale;
++}
++
++fn checkSemantics(o: std.json.ObjectMap) !void {
++    // Older exports omit these fields. An explicit incompatible variant must
++    // never run as a sigmoid, normalized, non-latent expert model.
++    if (o.get("moe_routing_method")) |v| {
++        if (v != .string or !std.mem.eql(u8, v.string, "sigmoid_topk")) return error.UnsupportedErgoSemantics;
++    }
++    if (o.get("moe_load_balance_strategy")) |v| {
++        if (v != .string or !std.mem.eql(u8, v.string, "deepseek")) return error.UnsupportedErgoSemantics;
++    }
++    if (o.get("moe_latent_size")) |v| {
++        if (v != .integer or v.integer != 0) return error.UnsupportedErgoSemantics;
++    }
++    if (o.get("moe_expert_output_rms_norm")) |v| {
++        if (v != .bool or !v.bool) return error.UnsupportedErgoSemantics;
++    }
++    if (o.get("tie_word_embeddings")) |v| {
++        if (v != .bool or v.bool) return error.UnsupportedErgoSemantics;
++    }
++}
++
++fn parseWidth(v: std.json.Value, expert: bool) !u32 {
++    // Match load.validateTrellis without rounding or casting untrusted floats to integers.
++    const bits: f64 = switch (v) {
+         .float => |f| f,
+         .integer => |i| @floatFromInt(i),
+-        else => error.InvalidErgoConfig,
++        else => return error.InvalidQuantConfig,
+     };
+-}
+-
+-fn optFloat(o: std.json.ObjectMap, key: []const u8) ?f32 {
+-    const v = o.get(key) orelse return null;
+-    return switch (v) {
+-        .null => null,
+-        .float => |f| @floatCast(f),
+-        .integer => |i| @floatFromInt(i),
+-        else => null,
++    const choices = if (expert) [_]u32{ 4, 5, 6, 8 } else [_]u32{ 6, 8, 10, 12 };
++    for (choices) |k2| if (bits * 2 == @as(f64, @floatFromInt(k2))) return k2;
++    return error.InvalidQuantConfig;
++}
++
++fn parseQuant(o: std.json.ObjectMap) !struct { up: u32, down: u32 } {
++    const qv = o.get("quantization_config") orelse return error.NotExl3;
++    if (qv != .object) return error.InvalidQuantConfig;
++    const qo = qv.object;
++    const qm = qo.get("quant_method") orelse return error.NotExl3;
++    if (qm != .string or !std.mem.eql(u8, qm.string, "exl3")) return error.NotExl3;
++    const cb = qo.get("codebook") orelse return error.UnsupportedCodebook;
++    if (cb != .string or !std.mem.eql(u8, cb.string, "mul1")) return error.UnsupportedCodebook;
++    if (qo.get("dense_bits")) |v| _ = try parseWidth(v, false);
++    if (qo.get("head_bits")) |v| _ = try parseWidth(v, false);
++    const bpp = qo.get("bits_per_projection") orelse return .{ .up = 6, .down = 6 };
++    if (bpp != .object) return error.InvalidQuantConfig;
++    return .{
++        .up = try parseWidth(bpp.object.get("up_proj") orelse return error.InvalidQuantConfig, true),
++        .down = try parseWidth(bpp.object.get("down_proj") orelse return error.InvalidQuantConfig, true),
+     };
+ }
+
+--- /dev/null
++++ b/zig/src/families/ergo/config_test.zig
+@@ -0,0 +1,162 @@
++const std = @import("std");
++const Config = @import("config.zig").Config;
++const allocator = std.testing.allocator;
++
++// Mia-AiLab/Ergo-1.1T-EXL3-v2-2.5bpw c4241de6, omitting the prose note.
++const fixture =
++    \\{
++    \\  "architectures": [
++    \\    "ErgoForCausalLM"
++    \\  ],
++    \\  "bos_token_id": 2,
++    \\  "eos_token_id": 1,
++    \\  "first_dense_intermediate_size": 32768,
++    \\  "global_attention_every_n_layers": 4,
++    \\  "global_attention_scale": null,
++    \\  "head_dim": 128,
++    \\  "hidden_size": 8192,
++    \\  "intermediate_size": 4096,
++    \\  "local_attention_window": 512,
++    \\  "max_position_embeddings": 1048576,
++    \\  "model_flavor": "55b",
++    \\  "model_type": "ergo",
++    \\  "moe_expert_output_rms_norm": true,
++    \\  "moe_intermediate_size": 4096,
++    \\  "moe_latent_size": 0,
++    \\  "moe_load_balance_strategy": "deepseek",
++    \\  "moe_routed_scaling_factor": 2.8284271247461903,
++    \\  "moe_routing_method": "sigmoid_topk",
++    \\  "num_attention_heads": 64,
++    \\  "num_dense_blocks": 1,
++    \\  "num_experts": 256,
++    \\  "num_experts_per_tok": 8,
++    \\  "num_hidden_layers": 64,
++    \\  "num_key_value_heads": 8,
++    \\  "pad_token_id": 0,
++    \\  "rms_norm_eps": 1e-12,
++    \\  "rope_theta": 1000000.0,
++    \\  "shared_intermediate_size": 8192,
++    \\  "source_tp_size": 1,
++    \\  "tie_word_embeddings": false,
++    \\  "torch_dtype": "bfloat16",
++    \\  "vocab_size": 262144,
++    \\  "quantization_config": {
++    \\    "quant_method": "exl3",
++    \\    "version": "1.7.1",
++    \\    "codebook": "mul1",
++    \\    "out_scales": "always",
++    \\    "bits_per_projection": {
++    \\      "up_proj": 2.5,
++    \\      "down_proj": 2.5
++    \\    },
++    \\    "dense_bits": 5.0,
++    \\    "head_bits": 6.0,
++    \\    "quantized_scope": "all_linears_except_router"
++    \\  }
++    \\}
++;
++
++fn parseVariant(from: []const u8, to: []const u8) !Config {
++    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, fixture, from));
++    const input = try std.mem.replaceOwned(u8, allocator, fixture, from, to);
++    defer allocator.free(input);
++    return Config.parse(allocator, input);
++}
++
++test "Mia c4241de6 layout and attention schedule" {
++    const c = try Config.parse(allocator, fixture);
++    try std.testing.expect(c.num_layers == 64 and c.localLayerCount() == 48 and c.globalLayerCount() == 16);
++    try std.testing.expect(c.local_window == 512 and c.max_position == 1048576);
++    try std.testing.expect(c.rope_theta == 1000000 and c.qkScale() == 0);
++    for (0..64) |i| {
++        try std.testing.expectEqual(i % 4 != 3, c.isLocalLayer(i));
++        try std.testing.expectEqual(i > 0, c.isMoeLayer(i));
++    }
++    try std.testing.expect(c.up_k2 == 5 and c.down_k2 == 5);
++    const v = try c.rankViewEx(4, true);
++    try std.testing.expect(v.moe_tp4 and v.local_experts == 256 and v.local_moe_inter == 1024);
++    try std.testing.expect(v.n_heads == 16 and v.n_kv_heads == 2 and v.local_vocab == 65536);
++    try std.testing.expect(v.dense_inter == 8192 and v.shared_inter == 2048);
++}
++
++test "attention groups and shared router slots fit CUDA kernels" {
++    for ([_][]const u8{ "0", "4", "16", "2147483647" }) |kv| {
++        const field = try std.fmt.allocPrint(allocator, "\"num_key_value_heads\": {s}", .{kv});
++        defer allocator.free(field);
++        try std.testing.expectError(error.UnsupportedGqa, parseVariant("\"num_key_value_heads\": 8", field));
++    }
++    try std.testing.expectError(error.UnsupportedGqa, parseVariant("\"num_attention_heads\": 64", "\"num_attention_heads\": 63"));
++    try std.testing.expectError(error.UnsupportedExperts, parseVariant("\"num_experts_per_tok\": 8", "\"num_experts_per_tok\": 9"));
++    try std.testing.expectError(error.UnsupportedExperts, parseVariant("\"num_experts_per_tok\": 8", "\"num_experts_per_tok\": 0"));
++    try std.testing.expectError(error.UnsupportedExperts, parseVariant("\"num_experts\": 256", "\"num_experts\": 4"));
++}
++
++test "dimension arithmetic cannot wrap the CUDA signed int ABI" {
++    try std.testing.expectError(error.InvalidErgoConfig, parseVariant("\"num_attention_heads\": 64", "\"num_attention_heads\": 9223372036854775807"));
++    try std.testing.expectError(error.InvalidErgoConfig, parseVariant("\"vocab_size\": 262144", "\"vocab_size\": 2147483648"));
++    try std.testing.expectError(error.InvalidErgoConfig, parseVariant("\"shared_intermediate_size\": 8192", "\"shared_intermediate_size\": -4"));
++}
++
++test "refuse changes to unsupported expert and embedding semantics" {
++    const cases = [_][2][]const u8{
++        .{ "\"sigmoid_topk\"", "\"softmax\"" },
++        .{ "\"deepseek\"", "\"other\"" },
++        .{ "\"moe_expert_output_rms_norm\": true", "\"moe_expert_output_rms_norm\": false" },
++        .{ "\"moe_latent_size\": 0", "\"moe_latent_size\": 1024" },
++        .{ "\"tie_word_embeddings\": false", "\"tie_word_embeddings\": true" },
++    };
++    for (cases) |case| try std.testing.expectError(error.UnsupportedErgoSemantics, parseVariant(case[0], case[1]));
++}
++
++test "reject unusable numeric parameters before computing rotary angles and scales" {
++    const cases = [_][2][]const u8{
++        .{ "1000000.0", "0.0" },                                                                 .{ "1000000.0", "1e50" },
++        .{ "1e-12", "1e-70" },                                                                   .{ "1e-12", "-1" },
++        .{ "2.8284271247461903", "0" },                                                          .{ "2.8284271247461903", "1e90" },
++        .{ ": null", ": true" },                                                                 .{ ": null", ": -4.0" },
++        .{ "\"global_attention_every_n_layers\": 4", "\"global_attention_every_n_layers\": 0" }, .{ "\"max_position_embeddings\": 1048576", "\"max_position_embeddings\": 0" },
++    };
++    for (cases) |case| try std.testing.expectError(error.InvalidErgoConfig, parseVariant(case[0], case[1]));
++    try std.testing.expectEqual(@as(f32, 2), (try parseVariant(": null", ": 4")).qkScale());
++}
++
++test "rank-local dense EXL3 tiles have no hidden tail" {
++    const cases = [_][2][]const u8{
++        .{ "\"first_dense_intermediate_size\": 32768", "\"first_dense_intermediate_size\": 32896" },
++        .{ "\"shared_intermediate_size\": 8192", "\"shared_intermediate_size\": 8320" },
++        .{ "\"vocab_size\": 262144", "\"vocab_size\": 262272" },
++    };
++    for (cases) |case| {
++        const changed = try parseVariant(case[0], case[1]);
++        try std.testing.expectError(error.BadWorld, changed.rankViewEx(4, true));
++    }
++}
++
++test "mul1 rejects malformed metadata instead of rounding or changing codebook" {
++    try std.testing.expectError(error.UnsupportedCodebook, parseVariant("\"codebook\": \"mul1\",", ""));
++    try std.testing.expectError(error.UnsupportedCodebook, parseVariant("\"mul1\"", "\"mcg\""));
++    const cases = [_][2][]const u8{
++        .{ "\"up_proj\": 2.5", "\"up_proj\": 2.45" },    .{ "\"up_proj\": 2.5", "\"up_proj\": -1" },
++        .{ "\"up_proj\": 2.5", "\"up_proj\": 1e80" },    .{ "\"up_proj\": 2.5", "\"up_proj\": null" },
++        .{ "\"down_proj\": 2.5", "\"down_proj\": 3.5" }, .{ "\"down_proj\": 2.5", "\"down_proj\": \"2.5\"" },
++        .{ "\"up_proj\": 2.5,", "" },                    .{ "\"dense_bits\": 5.0", "\"dense_bits\": 2.5" },
++        .{ "\"head_bits\": 6.0", "\"head_bits\": 4.5" },
++    };
++    for (cases) |case| try std.testing.expectError(error.InvalidQuantConfig, parseVariant(case[0], case[1]));
++}
++
++test "all supported expert widths and older sparse metadata stay compatible" {
++    const cases = [_][2][]const u8{
++        .{ "\"up_proj\": 2", "\"down_proj\": 2.0" },
++        .{ "\"up_proj\": 2.5", "\"down_proj\": 2.5" },
++        .{ "\"up_proj\": 3.0", "\"down_proj\": 3" },
++        .{ "\"up_proj\": 4", "\"down_proj\": 4.0" },
++    };
++    const widths = [_]u32{ 4, 5, 6, 8 };
++    for (cases, widths) |case, width| {
++        try std.testing.expectEqual(width, (try parseVariant("\"up_proj\": 2.5", case[0])).up_k2);
++        try std.testing.expectEqual(width, (try parseVariant("\"down_proj\": 2.5", case[1])).down_k2);
++    }
++    const legacy = try parseVariant("\"bits_per_projection\"", "\"legacy\"");
++    try std.testing.expect(legacy.up_k2 == 6 and legacy.down_k2 == 6);
++}

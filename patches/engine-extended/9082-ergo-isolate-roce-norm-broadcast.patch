@@ -1,0 +1,92 @@
+--- a/zig/src/fabric/tp/roce_device.cuh
++++ b/zig/src/fabric/tp/roce_device.cuh
+@@ -638,7 +638,12 @@
+     return __bfloat162float(__float2bfloat16_rn(x));
+ }
+
+-__device__ __forceinline__ float roce_block_sum_512(float v, float *smem) {
++// Consecutive RMS reductions share these 16 warp partials. A fast warp
++// may already be overwriting its partial while another reads the previous sum.
++// The first barrier of the next call protects the separate broadcast word.
++template <int N>
++__device__ __forceinline__ float roce_block_sum_512(float v, float (&smem)[N]) {
++    static_assert(N >= 17, "reserve one broadcast word beyond 16 partial sums");
+     const uint32_t lane = threadIdx.x & 31u;
+     const uint32_t warp = threadIdx.x >> 5;
+ #pragma unroll
+@@ -649,10 +654,10 @@
+     if (warp == 0u) {
+ #pragma unroll
+         for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+-        if (lane == 0u) smem[0] = s;
++        if (lane == 0u) smem[16] = s;
+     }
+     __syncthreads();
+-    return smem[0];
++    return smem[16];
+ }
+
+ __device__ __forceinline__ void roce_fwht128_hw(float (&v)[8], int hlane) {
+@@ -1180,7 +1185,7 @@
+     __shared__ uint32_t s_head[2];
+     __shared__ uint32_t s_bad;
+     __shared__ uint32_t s_done[kRoceMaxPeers * kRoceHcas];
+-    __shared__ float ep_smem[16];
++    __shared__ float ep_smem[17];
+     uint32_t seq = 0u;
+     uint64_t slot = 0u;
+     bool is_rs = false;
+@@ -1302,7 +1307,7 @@
+     __shared__ uint32_t s_head[2];
+     __shared__ uint32_t s_bad;
+     __shared__ uint32_t s_done[kRoceMaxPeers * kRoceHcas];
+-    __shared__ float ep_smem[16];
++    __shared__ float ep_smem[17];
+     uint32_t seq = 0u;
+     uint64_t slot = 0u;
+     bool is_rs = false;
+@@ -1464,7 +1469,7 @@
+     __shared__ uint32_t s_head[2];
+     __shared__ uint32_t s_bad;
+     __shared__ uint32_t s_done[kRoceMaxPeers * kRoceHcas];
+-    __shared__ float ep_smem[16];
++    __shared__ float ep_smem[17];
+     uint32_t seq = 0u;
+     uint64_t slot = 0u;
+     bool is_rs = false;
+@@ -1696,7 +1701,7 @@
+     __shared__ uint32_t s_head[2];
+     __shared__ uint32_t s_bad;
+     __shared__ uint32_t s_done[kRoceMaxPeers * kRoceHcas];
+-    __shared__ float ep_smem[16];
++    __shared__ float ep_smem[17];
+
+     if (a.base.world != 4u || a.base.rank >= 4u || a.base.n_hca == 0u || a.base.n_hca > 2u ||
+         a.base.slot_bytes == 0u || a.base.slot_bytes > (2u << 20)) {
+@@ -2600,7 +2605,7 @@
+     __shared__ uint32_t s_head[2];
+     __shared__ uint32_t s_bad;
+     __shared__ uint32_t s_done[kRoceMaxPeers * kRoceHcas];
+-    __shared__ float ep_smem[16];
++    __shared__ float ep_smem[17];
+
+     const uint32_t s = blockIdx.x;
+     const uint32_t tid = threadIdx.x;
+@@ -2773,7 +2778,7 @@
+     __shared__ uint32_t s_head[2];
+     __shared__ uint32_t s_bad;
+     __shared__ uint32_t s_done[kRoceMaxPeers * kRoceHcas];
+-    __shared__ float ep_smem[16];
++    __shared__ float ep_smem[17];
+
+     if (a.base.world != 4u || a.base.rank >= 4u || a.base.n_hca == 0u || a.base.n_hca > 2u ||
+         a.base.slot_bytes == 0u || a.base.slot_bytes > (2u << 20) || a.cr == 0u || a.cr > 16u) {
+@@ -3038,7 +3043,7 @@
+     __shared__ uint32_t s_head[2];
+     __shared__ uint32_t s_bad;
+     __shared__ uint32_t s_done[kRoceMaxPeers * kRoceHcas];
+-    __shared__ float ep_smem[16];
++    __shared__ float ep_smem[17];
+
+     if (a.base.world != 4u || a.base.rank >= 4u || a.base.n_hca == 0u || a.base.n_hca > 2u ||
+         a.base.slot_bytes == 0u || a.base.slot_bytes > (2u << 20) || a.rows == 0u || a.rows > 16u ||

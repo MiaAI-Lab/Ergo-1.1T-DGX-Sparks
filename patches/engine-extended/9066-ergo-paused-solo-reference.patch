@@ -1,0 +1,199 @@
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -267,6 +267,11 @@
+     draft_chances: std.ArrayList(f64) = .empty, // last full head prices, retained through zero-row rounds
+     draft_chances_cut: ?usize = null, // first chance a cut left unknown (null: measured); a chances hook marks it
+     copy_width: ?u32 = null,
++    /// Pricing compares live decoders only. A paused slot still owns KV.
++    pub fn activeDecoder(s: *const Stream, filled: usize) bool {
++        return !s.finished and !s.paused and filled >= s.prompt_len;
++    }
++
+     /// Serial target verification cannot amortize a neural head over rows.
+     /// Keep consuming target KV so the next shared round can ask again.
+     pub fn skipAutoHead(s: *const Stream) bool {
+--- a/zig/src/core/lanes/open.zig
++++ b/zig/src/core/lanes/open.zig
+@@ -145,7 +145,7 @@
+ /// The first drafts' depth for `reach`.
+ pub fn firstDepth(e: *Engine, s: *Stream, reach: Reach) !u32 {
+     // At admission this stream has not yet been appended to live.
+-    if (s.skipAutoHead() and e.activeCount() == 0) return 0;
++    if (s.skipAutoHead() and !e.hasRunnable()) return 0;
+     var who = win.who(s);
+     const d = if (reach == .head and e.cfg.node_probabilities) try e.rule.headDepth(&who, null, win.probe(e)) else try e.rule.depth(who);
+     return @intCast(if (e.cfg.shared_mtp_cap > 0 and e.live.items.len > 0) @min(d, e.cfg.shared_mtp_cap) else d); // joins a shared round
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -100,6 +100,11 @@
+         for (e.live.items) |s| n += @intFromBool(!s.finished);
+         return n;
+     }
++    /// A paused stream keeps its reservation but contributes no decode rows.
++    pub fn hasRunnable(e: *const Engine) bool {
++        for (e.live.items) |s| if (!s.finished and !s.paused) return true;
++        return false;
++    }
+     pub const addStream = open.add;
+     pub const addStreamCommitted = open.addCommitted;
+     pub const addStreams = open.addStreams;
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -19,6 +19,9 @@
+     /// A linear head/copy verifier may omit target picks after the first
+     /// rejection. Forced rows, trees, masks and auxiliary row consumers opt out.
+     allow_rejected_suffix: bool = false,
++    /// Taken before grammar partitioning and excluding paused peers. An
++    /// occupied backend slot may still be prefilling or waiting on the client.
++    solo_decode: bool = false,
+     early: bool = false, // also draft each row's first head draft behind the verify (speculate_early)
+     masks: []const u32 = &.{}, // structured output: each row's allowed-token bits (rows x words, lanes/grammar.zig); empty: none
+
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -591,7 +591,7 @@
+     const ds = try accept.depths(a, parents);
+     const positions = try a.alloc(u64, rows);
+     for (positions, ds) |*x, d| x.* = p.position + 1 + d;
+-    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .masks = p.masks, .allow_rejected_suffix = !early and p.canStopOnReject() };
++    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .masks = p.masks, .allow_rejected_suffix = !early and p.canStopOnReject(), .solo_decode = e.alone };
+ }
+
+ pub fn rowParents(e: *Engine, w: be.Window) ![]const i32 {
+--- a/zig/src/core/lanes/lanes.zig
++++ b/zig/src/core/lanes/lanes.zig
+@@ -74,6 +74,7 @@
+     std.testing.refAllDecls(@This());
+     _ = @import("engine_test.zig");
+     _ = @import("ergo_auto_test.zig");
++    _ = @import("ergo_pause_test.zig");
+     _ = @import("round_receipt.zig");
+     _ = @import("plain_streams_test.zig");
+     _ = @import("deep_chain_test.zig");
+--- /dev/null
++++ b/zig/src/core/lanes/ergo_pause_test.zig
+@@ -0,0 +1,101 @@
++//! An occupied slot can be paused or still waiting for its first prompt row.
++const std = @import("std");
++const t = std.testing;
++const be = @import("backend.zig");
++const fake = @import("fake.zig");
++const Engine = @import("engine.zig").Engine;
++const Stream = @import("stream.zig").Stream;
++const Config = @import("config.zig").Config;
++const gpa = t.allocator;
++
++const Inspector = struct {
++    // The fake target already owns the backend pointer. Read the policy on
++    // each dispatch, including the first paid window after a peer pauses.
++    fn verify(p: *anyopaque, windows: []const be.Window, result: []be.Verified) anyerror!void {
++        const target: *fake.Fake = @ptrCast(@alignCast(p));
++        for (windows) |w| {
++            const only = w.solo_decode;
++            try t.expectEqual(windows.len == 1, only);
++        }
++        return target.backend().verify(windows, result);
++    }
++};
++
++fn exercise(pause_first: bool, explicit: bool) !void {
++    var cfg = try Config.init(gpa, .{ .exact_width = 16, .gpu_tokens = false, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4, .fixed_draft_block = true, .root_copies = true, .hidden_rows = true, .batch_rows = 32, .max_streams = 4, .draft_streams = true }, 16, 15);
++    defer cfg.deinit(gpa);
++    var target: fake.Fake = .{ .gpa = gpa, .head_accepts = 1 };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var backend = target.backend();
++    backend.first_before_draft = true;
++    var table = backend.vtable.*;
++    table.verify = Inspector.verify;
++    backend.vtable = &table;
++    var e = Engine.init(gpa, &cfg, backend, clock.clock());
++    defer e.deinit();
++    var peer = try Stream.init(gpa, .{ .id = "paused", .prompt = &.{ 3, 27, 12 }, .max_new = 24, .eos = &.{}, .drafts = false });
++    defer peer.deinit(gpa);
++    var s = try Stream.init(gpa, .{ .id = "active", .prompt = &.{ 14, 39, 42 }, .max_new = 64, .eos = &.{}, .ergo_auto_draft = !explicit, .ergo_plain_reference = true });
++    defer s.deinit(gpa);
++    try e.addStream(&peer);
++    peer.paused = pause_first;
++    try e.addStream(&s);
++    try t.expectEqual(2, e.activeCount());
++    try t.expectEqual(explicit or !pause_first, s.next.?.count > 0);
++    try e.step();
++    if (!pause_first) try t.expect(s.next.?.count > 0);
++    const held_peer = peer.cache_len;
++    peer.paused = true;
++    try e.step();
++    try t.expectEqual(held_peer, peer.cache_len);
++    try t.expectEqual(explicit, s.next.?.count > 0);
++    peer.paused = false;
++    try e.step();
++    try t.expect(s.next.?.count > 0);
++    while (e.activeCount() > 0) {
++        if (e.steps > 100) return error.Stuck;
++        try e.step();
++    }
++    for (s.emitted(), s.prompt_len..) |tok, pos|
++        try t.expectEqual(fake.next(s.context.items[0..pos], s.sampling, pos), tok);
++}
++
++test "Ergo solo admission ignores paused peer without freeing its reservation" {
++    try exercise(true, false);
++    try exercise(true, true);
++}
++
++test "Ergo solo handoff retains one-row shape after shared proposal when a peer pauses" {
++    try exercise(false, true);
++    try exercise(false, false);
++}
++
++test "Ergo solo pricing counts ready decoders through pause, resume and prefill" {
++    var a = try Stream.init(gpa, .{ .id = "A", .prompt = &.{ 45, 7 }, .max_new = 32, .eos = &.{} });
++    defer a.deinit(gpa);
++    var b = try Stream.init(gpa, .{ .id = "B", .prompt = &.{ 23, 8 }, .max_new = 32, .eos = &.{} });
++    defer b.deinit(gpa);
++    var c = try Stream.init(gpa, .{ .id = "C", .prompt = &.{ 11, 7 }, .max_new = 32, .eos = &.{} });
++    defer c.deinit(gpa);
++    const Counter = struct {
++        fn count(streams: []const *Stream, positions: []const usize) usize {
++            var n: usize = 0;
++            for (streams, positions) |st, filled| {
++                const ready = st.activeDecoder(filled);
++                n += @intFromBool(ready);
++            }
++            return n;
++        }
++    };
++    const streams = [_]*Stream{ &a, &b, &c };
++    b.paused = true;
++    try t.expectEqual(1, Counter.count(&streams, &.{ 2, 2, 1 }));
++    b.paused = false;
++    try t.expectEqual(2, Counter.count(&streams, &.{ 2, 2, 1 }));
++    try t.expectEqual(3, Counter.count(&streams, &.{ 3, 2, 2 }));
++    c.paused = true;
++    try t.expectEqual(2, Counter.count(&streams, &.{ 3, 2, 2 }));
++    b.finished = true;
++    try t.expectEqual(1, Counter.count(&streams, &.{ 3, 2, 2 }));
++}
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -1398,7 +1398,10 @@
+         const fb_before: u64 = l.e.nuc_fast_fb_rounds;
+         if (all_greedy) {
+             const ref = @import("greedy_reference.zig");
+-            const reference = windows.len == 1 and ref.eligible(l.e.dr != null, l.lanes.count(), windows.len, windows[0].stream.drafts, windows[0].stream.grammar != null, windows[0].stream.ergo_plain_reference);
++            // The scheduler knows whether other reserved lanes are decoding.
++            // A lone grammar partition of a shared round has solo_decode=false.
++            const active = if (windows.len == 1 and windows[0].solo_decode) @as(usize, 1) else l.lanes.count();
++            const reference = windows.len == 1 and ref.eligible(l.e.dr != null, active, windows.len, windows[0].stream.drafts, windows[0].stream.grammar != null, windows[0].stream.ergo_plain_reference);
+             const split = reference and ref.linear(rows[0..n], max_window);
+             if (split and !l.reported_plain_reference) {
+                 l.reported_plain_reference = true;
+@@ -1867,7 +1870,7 @@
+         while (lit.next()) |ent| {
+             const st = ent.key_ptr.*;
+             const ln = ent.value_ptr.*;
+-            if (!st.finished and ln.filled >= st.prompt().len) active_lanes += 1;
++            if (st.activeDecoder(ln.filled)) active_lanes += 1;
+         }
+         const n_lanes = @max(@as(usize, 1), active_lanes);
+         const is_c4 = (n_lanes >= 3);

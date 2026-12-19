@@ -1,0 +1,11 @@
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -946,6 +946,8 @@
+                 }
+             else
+                 false;
++            // Only an attempted restore rejected by a peer is a fallback.
++            if (pick.serial != 0 and !restored) s.reuse_failed = true;
+             const hit = l.prefixes.commit(l.gpa, pick, ids.len, restored);
+             l.free &= ~(@as(u32, 1) << @intCast(hit.slot));
+             s.cached = @intCast(hit.at);

@@ -1,0 +1,262 @@
+--- a/zig/src/families/ergo/load.zig
++++ b/zig/src/families/ergo/load.zig
+@@ -6,6 +6,7 @@
+ const cuda = @import("cuda");
+ const core = @import("core");
+ const config = @import("config.zig");
++const prefetch = @import("prefetch.zig");
+ const Config = config.Config;
+ const RankView = config.RankView;
+
+@@ -592,7 +593,7 @@
+     defer core.checkpoint.freeShardFiles(gpa, files);
+
+     const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+-    var pf = ShardPrefetcher.init(gpa, io, files, exp_base, exp_base + E, view.moe_tp4, rank);
++    var pf = ShardPrefetcher.init(gpa, io, files, exp_base, exp_base + E, view.moe_tp4, tp4_hstripe, rank);
+     pf.start();
+     defer pf.deinit();
+     for (0..files.len) |fi| {
+@@ -1023,12 +1024,13 @@
+     e_lo: usize,
+     e_hi: usize,
+     moe_tp4: bool,
++    tp4_hstripe: bool,
+     rank: usize,
+     slots: [PREFETCH]Slot = @splat(.{}),
+     stop: std.atomic.Value(bool) = .init(false),
+     threads: [PREFETCH]?std.Thread = @splat(null),
+
+-    fn init(gpa: std.mem.Allocator, io: std.Io, files: []const []const u8, e_lo: usize, e_hi: usize, moe_tp4: bool, rank: usize) ShardPrefetcher {
++    fn init(gpa: std.mem.Allocator, io: std.Io, files: []const []const u8, e_lo: usize, e_hi: usize, moe_tp4: bool, tp4_hstripe: bool, rank: usize) ShardPrefetcher {
+         return .{
+             .gpa = gpa,
+             .io = io,
+@@ -1036,6 +1038,7 @@
+             .e_lo = e_lo,
+             .e_hi = e_hi,
+             .moe_tp4 = moe_tp4,
++            .tp4_hstripe = tp4_hstripe,
+             .rank = rank,
+         };
+     }
+@@ -1075,54 +1078,28 @@
+                 pf.slots[wi].state.store(2, .release);
+                 return;
+             };
+-            touchRankPages(&sf, pf.e_lo, pf.e_hi, pf.moe_tp4, pf.rank);
++            pf.touchRankPages(&sf);
+             pf.slots[wi].sf = sf;
+             pf.slots[wi].state.store(1, .release);
+         }
+     }
+
+-    fn touchRankPages(sf: *const core.safetensors.File, e_lo: usize, e_hi: usize, moe_tp4: bool, rank: usize) void {
++    fn touchRankPages(pf: *const ShardPrefetcher, sf: *const core.safetensors.File) void {
++        const page = std.heap.pageSize();
+         var acc: u8 = 0;
+         for (sf.names.keys()) |name| {
+-            var is_ex_dn = false;
+-            var is_ex_up = false;
++            var tail = name;
+             if (std.mem.startsWith(u8, name, "model.layers.")) {
+-                if (std.mem.indexOf(u8, name, ".experts.")) |ep| {
+-                    const rest = name[ep + ".experts.".len ..];
+-                    if (std.mem.indexOfScalar(u8, rest, '.')) |dot| {
+-                        const e_id = std.fmt.parseInt(usize, rest[0..dot], 10) catch continue;
+-                        if (e_id < e_lo or e_id >= e_hi) continue;
+-                        if (moe_tp4) {
+-                            const tail = rest[dot + 1 ..];
+-                            if (std.mem.eql(u8, tail, "down_proj.trellis")) is_ex_dn = true;
+-                            if (std.mem.eql(u8, tail, "up_proj.trellis")) is_ex_up = true;
+-                        }
+-                    }
+-                }
++                const ep = std.mem.indexOf(u8, name, ".experts.") orelse continue;
++                const rest = name[ep + ".experts.".len ..];
++                const dot = std.mem.indexOfScalar(u8, rest, '.') orelse continue;
++                const e_id = std.fmt.parseInt(usize, rest[0..dot], 10) catch continue;
++                if (e_id < pf.e_lo or e_id >= pf.e_hi) continue;
++                tail = rest[dot + 1 ..];
+             }
+             const t = sf.get(name) orelse continue;
+-            if (is_ex_dn and (t.bytes.len & 3) == 0) {
+-                // Contiguous 1/4 slice of down_proj.trellis -> skips 75% of NFS traffic (145 GiB/worker)!
+-                const q = t.bytes.len / 4;
+-                var off: usize = rank * q;
+-                const end = off + q;
+-                while (off < end) : (off += 4096) acc ^= t.bytes[off];
+-            } else if (is_ex_up and t.shape.len >= 3 and t.shape[0] > 0) {
+-                const kt_tot: usize = @intCast(t.shape[0]);
+-                const row_b = t.bytes.len / kt_tot;
+-                const sl_b = row_b / 4;
+-                var kt: usize = 0;
+-                while (kt < kt_tot) : (kt += 1) {
+-                    const base = kt * row_b + rank * sl_b;
+-                    var p_off: usize = 0;
+-                    while (p_off < sl_b) : (p_off += 4096) acc ^= t.bytes[base + p_off];
+-                }
+-            } else {
+-                var off: usize = 0;
+-                while (off < t.bytes.len) : (off += 4096) {
+-                    acc ^= t.bytes[off];
+-                }
+-            }
++            const layout = if (pf.moe_tp4) prefetch.choose(tail, pf.tp4_hstripe) else .whole;
++            acc ^= prefetch.touch(t, layout, pf.rank, page);
+         }
+         std.mem.doNotOptimizeAway(acc);
+     }
+--- /dev/null
++++ b/zig/src/families/ergo/prefetch.zig
+@@ -0,0 +1,150 @@
++//! Page-in the same TP4 trellis slices the loader will copy. No extra mappings
++//! or read requests. Shape validation remains the loader's responsibility.
++const std = @import("std");
++
++pub const Layout = enum { whole, contiguous, striped };
++
++pub fn choose(tail: []const u8, hstripe: bool) Layout {
++    if (std.mem.eql(u8, tail, "tok_embeddings.weight")) return .contiguous;
++    if (std.mem.eql(u8, tail, "up_proj.trellis") or std.mem.eql(u8, tail, "output.trellis")) return .striped;
++    if (std.mem.eql(u8, tail, "down_proj.trellis")) return if (hstripe) .striped else .contiguous;
++    return .whole;
++}
++
++const Plan = struct {
++    count: usize,
++    stride: usize,
++    offset: usize,
++    len: usize,
++
++    fn start(self: Plan, row: usize) usize {
++        return row * self.stride + self.offset;
++    }
++};
++
++fn makePlan(t: anytype, size: usize, layout: Layout, rank: usize) ?Plan {
++    if (size == 0) return null;
++    if (layout == .whole) return .{ .count = 1, .stride = size, .offset = 0, .len = size };
++    if (rank >= 4 or (layout == .striped and t.rank != 3)) return null;
++    const count = if (layout == .striped) t.shape[0] else 1;
++    if (count == 0 or size % count != 0) return null;
++    const stride = size / count;
++    if (stride % 4 != 0) return null;
++    const width = stride / 4;
++    return .{ .count = count, .stride = stride, .offset = rank * width, .len = width };
++}
++
++pub fn touch(t: anytype, layout: Layout, rank: usize, page: usize) u8 {
++    const plan = makePlan(t, t.bytes.len, layout, rank) orelse return 0;
++    var acc: u8 = 0;
++    var next_page: usize = 0;
++    for (0..plan.count) |row| {
++        const start = plan.start(row);
++        // Linux/aarch64 may use 64 KiB pages covering multiple K rows.
++        const first = @max(start, next_page);
++        if (first >= start + plan.len) continue;
++        const span = t.bytes[first .. start + plan.len];
++        // A shard header or previous tensor can shift the span away from
++        // a page boundary. Touch the first byte, then each page boundary.
++        acc ^= span[0];
++        var i = page - (@intFromPtr(span.ptr) & (page - 1));
++        while (i < span.len) : (i += page) acc ^= span[i];
++        next_page = first + i;
++    }
++    return acc;
++}
++
++test "TP4 H-stripe down reads each K tile's N stripe, including the last row" {
++    const t = .{ .rank = 3, .shape = [_]usize{ 256, 512, 40 } };
++    const row = 512 * 40 * 2;
++    const size = row * 256;
++    for (0..4) |rank| {
++        const plan = makePlan(t, size, choose("down_proj.trellis", true), rank).?;
++        try std.testing.expectEqual(256, plan.count);
++        try std.testing.expectEqual(10240, plan.len);
++        for (0..256) |kt| {
++            try std.testing.expectEqual(kt * row + rank * 10240, plan.start(kt));
++            try std.testing.expect(plan.start(kt) + plan.len <= size);
++        }
++    }
++}
++
++test "ordinary TP4 down takes contiguous K blocks and up always takes N stripes" {
++    const down = .{ .rank = 3, .shape = [_]usize{ 256, 512, 40 } };
++    const up = .{ .rank = 3, .shape = [_]usize{ 512, 256, 40 } };
++    const size = 10 << 20;
++    for (0..4) |rank| {
++        const dn = makePlan(down, size, choose("down_proj.trellis", false), rank).?;
++        try std.testing.expectEqual(1, dn.count);
++        try std.testing.expectEqual(size / 4, dn.len);
++        try std.testing.expectEqual(rank * (size / 4), dn.start(0));
++        for ([_]bool{ true, false }) |hs| {
++            const plan = makePlan(up, size, choose("up_proj.trellis", hs), rank).?;
++            try std.testing.expectEqual(512, plan.count);
++            try std.testing.expectEqual(5120, plan.len);
++            try std.testing.expectEqual(511 * 20480 + rank * 5120, plan.start(511));
++        }
++    }
++}
++
++test "prefetch includes trailing partial pages and never the next byte" {
++    var data: [64]u8 align(16) = @splat(0);
++    data[14] = 8;
++    data[15] = 1;
++    @memset(data[16..32], 2);
++    data[32] = 4;
++    data[33] = 16;
++    const view = data[15..33];
++    const t = .{ .rank = 1, .shape = [_]usize{view.len}, .bytes = view };
++    try std.testing.expectEqual(7, touch(t, choose("up_proj.suh", true), 2, 16));
++    try std.testing.expectEqual(3, touch(.{ .rank = 1, .shape = [_]usize{17}, .bytes = data[15..32] }, .whole, 0, 16));
++}
++
++test "prefetch skips invalid untrusted trellis shapes until the loader validates them" {
++    const good = .{ .rank = 3, .shape = [_]usize{ 2, 4, 40 } };
++    const flat = .{ .rank = 1, .shape = [_]usize{640} };
++    const empty = .{ .rank = 3, .shape = [_]usize{ 0, 4, 40 } };
++    try std.testing.expect(makePlan(good, 640, .striped, 4) == null);
++    try std.testing.expect(makePlan(good, 638, .striped, 3) == null);
++    try std.testing.expect(makePlan(good, 639, .contiguous, 0) == null);
++    try std.testing.expect(makePlan(flat, 640, .striped, 0) == null);
++    try std.testing.expect(makePlan(empty, 0, .striped, 0) == null);
++    try std.testing.expect(makePlan(good, 0, .whole, 0) == null);
++}
++
++test "TP4 vocabulary uses contiguous embeddings and striped EXL3 head" {
++    const embedding = .{ .rank = 2, .shape = [_]usize{ 262144, 8192 } };
++    const head = .{ .rank = 3, .shape = [_]usize{ 512, 16384, 96 } };
++    for (0..4) |rank| {
++        const emb = makePlan(embedding, 8 << 30, choose("tok_embeddings.weight", true), rank).?;
++        try std.testing.expectEqual(rank * (2 << 30), emb.start(0));
++        try std.testing.expectEqual(2 << 30, emb.len);
++        const out = makePlan(head, 1536 << 20, choose("output.trellis", false), rank).?;
++        try std.testing.expectEqual(512, out.count);
++        try std.testing.expectEqual(768 << 10, out.len);
++        try std.testing.expectEqual((511 * (3 << 20)) + rank * out.len, out.start(511));
++        try std.testing.expectEqual(Layout.whole, choose("output.suh", false));
++    }
++}
++
++test "page touches match each rank's slices and preserve full EP reads" {
++    var data: [128]u8 align(16) = @splat(0);
++    for (0..8) |i| data[i * 16] = @as(u8, 1) << @intCast(i);
++    const t = .{ .rank = @as(u8, 3), .shape = [_]usize{ 2, 4, 8, 1, 1 }, .bytes = @as([]const u8, &data) };
++    for (0..4) |rank| {
++        const stripe = data[rank * 16] ^ data[64 + rank * 16];
++        const block = data[rank * 32] ^ data[rank * 32 + 16];
++        try std.testing.expectEqual(stripe, touch(t, choose("down_proj.trellis", true), rank, 16));
++        try std.testing.expectEqual(block, touch(t, choose("down_proj.trellis", false), rank, 16));
++        try std.testing.expectEqual(255, touch(t, .whole, rank, 16));
++    }
++    try std.testing.expectEqual(0, touch(t, .striped, 4, 16));
++}
++
++test "wide OS pages shared by several stripe rows are touched once" {
++    var data: [128]u8 align(64) = undefined;
++    @memset(data[0..64], 1);
++    @memset(data[64..128], 2);
++    const t = .{ .rank = 3, .shape = [_]usize{ 8, 4, 2 }, .bytes = &data };
++    for (0..4) |rank| try std.testing.expectEqual(3, touch(t, .striped, rank, 64));
++}

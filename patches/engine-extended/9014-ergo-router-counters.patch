@@ -1,0 +1,12 @@
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -1134,7 +1134,8 @@
+         m.p_plan = .{
+             .members = try m.arena.alloc(P * 4),
+             .items = try m.arena.alloc(max_items_64 * 3 * 4),
+-            .counts = try m.arena.alloc(4),
++            // experts.cu place_items writes the tile and active expert counts.
++            .counts = try m.arena.alloc(2 * @sizeOf(i32)),
+             .rank = try m.arena.alloc(P * 4),
+             .hist = try m.arena.alloc(nblk_plan * v.local_experts * 4),
+         };

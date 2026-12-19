@@ -1,0 +1,56 @@
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -5294,6 +5294,10 @@
+                     m.canPrefillW8A8(L.shared_up_t, m1, v.shared_inter, H, 48 * 1024 * 1024);
+                 const w8a8_sh_dn = w8a8_sh_up and m.canW8A8Fused(L.shared_down_t, m0, H, v.shared_inter) and
+                     m.canW8A8Fused(L.shared_down_t, m1, H, v.shared_inter);
++                // Fused shared down writes stripes directly in the second half.
++                // Otherwise, after both attention reductions finish, pack from
++                // there into the first half. The next reuse is after RS on s_aux.
++                const sh_hs_send = if (w8a8_sh_dn) m.b.partial + sh_base_dyn * H * 2 else m.b.partial;
+                 const mb1_split_a: usize = if (m1 >= 1920) m.prefill_mb1_split else if (m.prefill_mb1_split >= 256 and m1 >= 896) 384 else 0;
+                 const use_mb1_split = mb1_split_a >= 256 and mb1_split_a + 384 <= m1 and
+                     w8a8_wo and w8a8_sh_dn and m.prefill_fused_s8 and L.experts.shared_in and m.w.world > 1 and
+@@ -5774,14 +5778,12 @@
+                     }
+                     try m.gemms.run(s, m.b.ffn_act, w_sh_dn, m.b.partial + (sh_base_dyn + m0) * H * 2, m1, H, v.shared_inter, .bf16);
+                     if (use_hs_dyn) {
+-                        // Pack [rows, H] -> [4, rows, H/4] via w_deq_slot1 scratch when non-W8A8 shared_down ran
+                         var pa: Args = .{};
+                         pa.add(m.b.partial + sh_base_dyn * H * 2);
+-                        pa.add(w_deq_slot1);
++                        pa.add(sh_hs_send);
+                         pa.add(ci(rows));
+                         pa.add(ci(H));
+                         try cuda.launch.launch(m.f_bf16_pack_hstripe, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &pa);
+-                        try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.b.partial + sh_base_dyn * H * 2, w_deq_slot1, rows * H * 2, s.handle), "ergo hs sh pack");
+                     }
+                 }
+                 try m.ev_ar_start.record(s);
+@@ -5789,7 +5791,7 @@
+                 // Kick off RS/AR(shared) on s_aux immediately while Router(MB1) runs!
+                 try m.s_aux.wait(m.ev_ar_start);
+                 if (use_hs_dyn) {
+-                    try m.runTp4HstripeShRs(m.s_aux, m.b.partial + sh_base_dyn * H * 2, m.b.recv + sh_base_dyn * H * 2, rows);
++                    try m.runTp4HstripeShRs(m.s_aux, sh_hs_send, m.b.recv + sh_base_dyn * H * 2, rows);
+                 } else if (use_rowq_dyn) {
+                     try m.runTp4NcclShRs(m.s_aux, m.b.partial + sh_base_dyn * H * 2, m.b.recv + sh_base_dyn * H * 2, m0);
+                     try m.runTp4NcclShRs(m.s_aux, m.b.partial + (sh_base_dyn + m0) * H * 2, m.b.recv + (sh_base_dyn + m0) * H * 2, m1);
+@@ -6009,15 +6011,14 @@
+                             try m.gemms.run(s, m.b.ffn_act, w_sh_dn, m.b.partial + (sh_base_dyn + m0) * H * 2, m1, H, v.shared_inter, .bf16);
+                             var pa: Args = .{};
+                             pa.add(m.b.partial + sh_base_dyn * H * 2);
+-                            pa.add(w_deq_slot1);
++                            pa.add(sh_hs_send);
+                             pa.add(ci(rows));
+                             pa.add(ci(H));
+                             try cuda.launch.launch(m.f_bf16_pack_hstripe, .{ .grid = .{ .x = u(rows), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &pa);
+-                            try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.b.partial + sh_base_dyn * H * 2, w_deq_slot1, rows * H * 2, s.handle), "ergo hs sh pack");
+                         }
+                         try m.ev_ar_start.record(s);
+                         try m.s_aux.wait(m.ev_ar_start);
+-                        try m.runTp4HstripeShRs(m.s_aux, m.b.partial + sh_base_dyn * H * 2, m.b.recv + sh_base_dyn * H * 2, rows);
++                        try m.runTp4HstripeShRs(m.s_aux, sh_hs_send, m.b.recv + sh_base_dyn * H * 2, rows);
+                         try s.wait(m.ev_hs_ag1);
+                     } else {
+                         try m.ev_hs_up0.record(s);

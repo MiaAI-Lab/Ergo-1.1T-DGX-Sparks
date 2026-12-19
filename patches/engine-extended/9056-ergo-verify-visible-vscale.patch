@@ -1,0 +1,175 @@
+--- a/zig/kernels/cuda/ergo/attention.cu
++++ b/zig/kernels/cuda/ergo/attention.cu
+@@ -787,7 +787,7 @@
+     __shared__ float Ksc[2][TK];
+     __shared__ float Vsc[2][TK];
+     __shared__ float Qsc[NW * 2][G];
+-    __shared__ int meta_sh[10]; // 0:r_start 1:r_end 2:slot 3:base(min_pos) 4:max_pos 5:k_begin 6:k_end 7:max_lo 8:is_tree 9:pad
++    __shared__ int meta_sh[10]; // 0:r_start 1:r_end 2:slot 3:base(min_pos) 4:max_pos 5:k_begin 6:k_end 7:max_lo 8..9:reserved
+
+     const int tid = threadIdx.x;
+     const int warp = tid >> 5;
+@@ -802,7 +802,6 @@
+         const int sl = slot_buf[rs];
+         int minp = pos_buf[rs], maxp = minp;
+         int min_rp = rope_pos_buf[rs], max_rp = min_rp;
+-        int is_tree = 0;
+         for (int i = 0; i < B; ++i) {
+             const int p = pos_buf[rs + i];
+             const int rp = rope_pos_buf[rs + i];
+@@ -810,8 +809,6 @@
+             if (p > maxp) maxp = p;
+             if (rp < min_rp) min_rp = rp;
+             if (rp > max_rp) max_rp = rp;
+-            const uint32_t chain_mask = (1u << (i + 1)) - 1u;
+-            if (rp != p || tree_mask_buf[rs + i] != chain_mask) is_tree = 1;
+         }
+         const int grp_lo = (window > 0) ? max(0, min_rp + 1 - window) : 0;
+         const int grp_hi = maxp + 1;
+@@ -829,16 +826,15 @@
+         meta_sh[5] = kb0;
+         meta_sh[6] = ke0;
+         meta_sh[7] = (window > 0) ? max(0, max_rp + 1 - window) : 0;
+-        meta_sh[8] = is_tree;
++        meta_sh[8] = 0;
+         meta_sh[9] = 0;
+     }
+     __syncthreads();
+
+     const int row0 = meta_sh[0] + 2 * warp;
+-    const int flags = (row0 < meta_sh[1] ? 1 : 0) | (row0 + 1 < meta_sh[1] ? 2 : 0) | (meta_sh[8] ? 4 : 0);
++    const int flags = (row0 < meta_sh[1] ? 1 : 0) | (row0 + 1 < meta_sh[1] ? 2 : 0);
+     const bool live0 = (flags & 1) != 0;
+     const bool live1 = (flags & 2) != 0;
+-    const bool is_tree = (flags & 4) != 0;
+
+     if (meta_sh[5] >= meta_sh[6]) {
+         if (t == 0) {
+@@ -1092,33 +1088,35 @@
+             const int lo1 = (!interior && live1 && window > 0) ? max(0, rope_pos_buf[row0 + 1] + 1 - window) : 0;
+             const uint32_t tm0 = (!interior && live0) ? tree_mask_buf[row0] : 0u;
+             const uint32_t tm1 = (!interior && live1) ? tree_mask_buf[row0 + 1] : 0u;
+-            if (interior || !is_tree) {
++            // Hidden future rows and out-of-window rows must not influence
++            // the scale used before rounding the visible weights to FP16.
++            float vm0, vm1;
++            if (interior) {
+                 float vm = fabsf(Vsc[st][lane]);
+ #pragma unroll
+                 for (int off = 16; off > 0; off >>= 1) vm = fmaxf(vm, __shfl_xor_sync(0xffffffffu, vm, off));
+-                tv0 = (vm > 1e-30f) ? ((ti > 0 && vm <= prev_tv0 && vm * 64.0f >= prev_tv0) ? prev_tv0 : vm) : 1.0f;
+-                tv1 = tv0;
+-                tv0_same = (ti > 0 && tv0 == prev_tv0);
+-                tv1_same = (ti > 0 && tv1 == prev_tv1);
++                vm0 = vm;
++                vm1 = vm;
+             } else {
+                 const int key_l = kb + lane;
+                 const int j_l = key_l - base_pos;
+                 const bool vis0 = live0 && key_l < k_end && ((key_l < base_pos) ? (key_l >= lo0) : (j_l < 16 && ((tm0 >> j_l) & 1u) != 0u));
+                 const bool vis1 = live1 && key_l < k_end && ((key_l < base_pos) ? (key_l >= lo1) : (j_l < 16 && ((tm1 >> j_l) & 1u) != 0u));
+-                float vm0 = vis0 ? fabsf(Vsc[st][lane]) : 0.0f;
+-                float vm1 = vis1 ? fabsf(Vsc[st][lane]) : 0.0f;
++                vm0 = vis0 ? fabsf(Vsc[st][lane]) : 0.0f;
++                vm1 = vis1 ? fabsf(Vsc[st][lane]) : 0.0f;
+ #pragma unroll
+                 for (int off = 16; off > 0; off >>= 1) {
+                     vm0 = fmaxf(vm0, __shfl_xor_sync(0xffffffffu, vm0, off));
+                     vm1 = fmaxf(vm1, __shfl_xor_sync(0xffffffffu, vm1, off));
+                 }
+-                const bool has0 = (m0 != -INFINITY);
+-                const bool has1 = (m1 != -INFINITY);
+-                tv0 = (vm0 > 1e-30f) ? ((has0 && vm0 <= prev_tv0 && vm0 * 64.0f >= prev_tv0) ? prev_tv0 : vm0) : (has0 ? prev_tv0 : 1.0f);
+-                tv1 = (vm1 > 1e-30f) ? ((has1 && vm1 <= prev_tv1 && vm1 * 64.0f >= prev_tv1) ? prev_tv1 : vm1) : (has1 ? prev_tv1 : 1.0f);
+-                tv0_same = (has0 && tv0 == prev_tv0);
+-                tv1_same = (has1 && tv1 == prev_tv1);
+-            }
++            }
++            // A prior boundary tile can leave two different running scales.
++            const bool has0 = (m0 != -INFINITY);
++            const bool has1 = (m1 != -INFINITY);
++            tv0 = (vm0 > 1e-30f) ? ((has0 && vm0 <= prev_tv0 && vm0 * 64.0f >= prev_tv0) ? prev_tv0 : vm0) : (has0 ? prev_tv0 : 1.0f);
++            tv1 = (vm1 > 1e-30f) ? ((has1 && vm1 <= prev_tv1 && vm1 * 64.0f >= prev_tv1) ? prev_tv1 : vm1) : (has1 ? prev_tv1 : 1.0f);
++            tv0_same = (has0 && tv0 == prev_tv0);
++            tv1_same = (has1 && tv1 == prev_tv1);
+             const float inv_tv0 = 1.0f / tv0;
+             const float inv_tv1 = 1.0f / tv1;
+
+@@ -1508,14 +1506,13 @@
+
+     if (tid == 0) {
+         const int rs = grp_start[gr], B = grp_len[gr], re = rs + B, sl = slot_buf[rs];
+-        int minp = pos_buf[rs], maxp = minp, min_rp = rope_pos_buf[rs], max_rp = min_rp, is_tree = 0;
++        int minp = pos_buf[rs], maxp = minp, min_rp = rope_pos_buf[rs], max_rp = min_rp;
+         for (int i = 0; i < B; ++i) {
+             const int p = pos_buf[rs + i], rp = rope_pos_buf[rs + i];
+             if (p < minp) minp = p;
+             if (p > maxp) maxp = p;
+             if (rp < min_rp) min_rp = rp;
+             if (rp > max_rp) max_rp = rp;
+-            if (rp != p || tree_mask_buf[rs + i] != ((1u << (i + 1)) - 1u)) is_tree = 1;
+         }
+         const int grp_lo = (window > 0) ? max(0, min_rp + 1 - window) : 0;
+         const int grp_hi = maxp + 1;
+@@ -1523,14 +1520,13 @@
+         const int t_lo = (total_tiles * ch) / n_chunks, t_hi = (total_tiles * (ch + 1)) / n_chunks;
+         meta_sh[0] = rs; meta_sh[1] = re; meta_sh[2] = sl; meta_sh[3] = minp; meta_sh[4] = maxp;
+         meta_sh[5] = grp_lo + t_lo * TK; meta_sh[6] = min(grp_hi, grp_lo + t_hi * TK);
+-        meta_sh[7] = (window > 0) ? max(0, max_rp + 1 - window) : 0; meta_sh[8] = is_tree; meta_sh[9] = 0;
++        meta_sh[7] = (window > 0) ? max(0, max_rp + 1 - window) : 0; meta_sh[8] = 0; meta_sh[9] = 0;
+     }
+     __syncthreads();
+
+     const int row0 = meta_sh[0] + 2 * warp;
+     const bool live0 = (row0 < meta_sh[1]);
+     const bool live1 = (row0 + 1 < meta_sh[1]);
+-    const bool is_tree = (meta_sh[8] != 0);
+
+     if (meta_sh[5] >= meta_sh[6]) {
+         if (t == 0) {
+@@ -1680,30 +1676,33 @@
+             const int lo1 = (!interior && live1 && window > 0) ? max(0, rope_pos_buf[row0 + 1] + 1 - window) : 0;
+             const uint32_t tm0 = (!interior && live0) ? tree_mask_buf[row0] : 0u;
+             const uint32_t tm1 = (!interior && live1) ? tree_mask_buf[row0 + 1] : 0u;
+-            if (interior || !is_tree) {
++            // Hidden future rows and out-of-window rows must not influence
++            // the scale used before rounding the visible weights to FP16.
++            float vm0, vm1;
++            if (interior) {
+                 float vm = fabsf(Vsc[lane]);
+ #pragma unroll
+                 for (int off = 16; off > 0; off >>= 1) vm = fmaxf(vm, __shfl_xor_sync(0xffffffffu, vm, off));
+-                tv0 = (vm > 1e-30f) ? ((ti > 0 && vm <= prev_tv0 && vm * 64.0f >= prev_tv0) ? prev_tv0 : vm) : 1.0f;
+-                tv1 = tv0;
+-                tv0_same = (ti > 0 && tv0 == prev_tv0);
+-                tv1_same = (ti > 0 && tv1 == prev_tv1);
++                vm0 = vm;
++                vm1 = vm;
+             } else {
+                 const int key_l = kb + lane, j_l = key_l - base_pos;
+                 const bool vis0 = live0 && key_l < k_end && ((key_l < base_pos) ? (key_l >= lo0) : (j_l < 16 && ((tm0 >> j_l) & 1u) != 0u));
+                 const bool vis1 = live1 && key_l < k_end && ((key_l < base_pos) ? (key_l >= lo1) : (j_l < 16 && ((tm1 >> j_l) & 1u) != 0u));
+-                float vm0 = vis0 ? fabsf(Vsc[lane]) : 0.0f, vm1 = vis1 ? fabsf(Vsc[lane]) : 0.0f;
++                vm0 = vis0 ? fabsf(Vsc[lane]) : 0.0f;
++                vm1 = vis1 ? fabsf(Vsc[lane]) : 0.0f;
+ #pragma unroll
+                 for (int off = 16; off > 0; off >>= 1) {
+                     vm0 = fmaxf(vm0, __shfl_xor_sync(0xffffffffu, vm0, off));
+                     vm1 = fmaxf(vm1, __shfl_xor_sync(0xffffffffu, vm1, off));
+                 }
+-                const bool has0 = (m0 != -INFINITY), has1 = (m1 != -INFINITY);
+-                tv0 = (vm0 > 1e-30f) ? ((has0 && vm0 <= prev_tv0 && vm0 * 64.0f >= prev_tv0) ? prev_tv0 : vm0) : (has0 ? prev_tv0 : 1.0f);
+-                tv1 = (vm1 > 1e-30f) ? ((has1 && vm1 <= prev_tv1 && vm1 * 64.0f >= prev_tv1) ? prev_tv1 : vm1) : (has1 ? prev_tv1 : 1.0f);
+-                tv0_same = (has0 && tv0 == prev_tv0);
+-                tv1_same = (has1 && tv1 == prev_tv1);
+-            }
++            }
++            // A prior boundary tile can leave two different running scales.
++            const bool has0 = (m0 != -INFINITY), has1 = (m1 != -INFINITY);
++            tv0 = (vm0 > 1e-30f) ? ((has0 && vm0 <= prev_tv0 && vm0 * 64.0f >= prev_tv0) ? prev_tv0 : vm0) : (has0 ? prev_tv0 : 1.0f);
++            tv1 = (vm1 > 1e-30f) ? ((has1 && vm1 <= prev_tv1 && vm1 * 64.0f >= prev_tv1) ? prev_tv1 : vm1) : (has1 ? prev_tv1 : 1.0f);
++            tv0_same = (has0 && tv0 == prev_tv0);
++            tv1_same = (has1 && tv1 == prev_tv1);
+             const float inv_tv0 = 1.0f / tv0, inv_tv1 = 1.0f / tv1;
+             const float q_sc0 = Qsc[2 * warp][g], q_sc1 = Qsc[2 * warp + 1][g];
+             float mx0 = m0, mx1 = m1;

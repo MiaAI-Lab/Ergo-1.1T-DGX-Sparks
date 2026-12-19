@@ -1,0 +1,13 @@
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -1163,7 +1163,9 @@
+             .xu = try m.arena.alloc((if (all_shared_in) MAX_ROWS else P) * H * 2),
+             .xd = try m.arena.alloc(if (w.tp4_hstripe) @max(4 * P * I, 4 * P_dec * I * 2) else P * I * 2),
+             .z = try m.arena.alloc(if (all_fast_spec) 256 else @max(4 * I, 2 * H) * P_dec * 4),
+-            .ey = try m.arena.alloc(if (w.tp4_hstripe) (P * (H / 4) * 2) else (P * H * 2)),
++            // Decode Split-K borrows ey from +16 MiB. Preserve its 48 MiB
++            // scratch budget even when an H/4 shard would be smaller.
++            .ey = try m.arena.alloc(@max(48 * 1024 * 1024, if (w.tp4_hstripe) (P * (H / 4) * 2) else (P * H * 2))),
+             .hs_sq = try m.arena.alloc(if (w.tp4_hstripe) (4 * 1024 * 1024) else 16),
+             .up_sk_cnt = try m.arena.zeros(256 * 16 * 4),
+             .ex_ids = try m.arena.alloc(v.local_experts * 4),

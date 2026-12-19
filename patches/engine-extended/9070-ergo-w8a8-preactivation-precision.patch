@@ -1,0 +1,88 @@
+--- a/zig/kernels/cuda/ergo/glue.cu
++++ b/zig/kernels/cuda/ergo/glue.cu
+@@ -4453,6 +4453,13 @@
+     }
+ }
+
++// Match the Q8 decode projection and ReLU2 boundaries. BF16 output
++// stores round the square; S8 needs the same rounding before row scaling.
++__device__ __forceinline__ float ergo_w8_relu2(float x) {
++    const float r = fmaxf(bf16r(x), 0.0f);
++    return r * r;
++}
++
+ template <bool RELU2>
+ __device__ __forceinline__ void i32_to_bf16_scale_body(
+     const int32_t* __restrict__ in,
+@@ -4472,10 +4479,10 @@
+     float v2 = (float)iv.z * asc * wsc.z;
+     float v3 = (float)iv.w * asc * wsc.w;
+     if constexpr (RELU2) {
+-        v0 = fmaxf(v0, 0.0f); v0 = v0 * v0;
+-        v1 = fmaxf(v1, 0.0f); v1 = v1 * v1;
+-        v2 = fmaxf(v2, 0.0f); v2 = v2 * v2;
+-        v3 = fmaxf(v3, 0.0f); v3 = v3 * v3;
++        v0 = ergo_w8_relu2(v0);
++        v1 = ergo_w8_relu2(v1);
++        v2 = ergo_w8_relu2(v2);
++        v3 = ergo_w8_relu2(v3);
+     }
+     const __nv_bfloat162 b0 = __floats2bfloat162_rn(v0, v1);
+     const __nv_bfloat162 b1 = __floats2bfloat162_rn(v2, v3);
+@@ -4524,10 +4531,10 @@
+             if (c4 < n4) {
+                 const int4 iv = src[c4];
+                 const float4 ws = __ldg(wsrc + c4);
+-                float v0 = fmaxf((float)iv.x * asc * ws.x, 0.0f); v0 = v0 * v0;
+-                float v1 = fmaxf((float)iv.y * asc * ws.y, 0.0f); v1 = v1 * v1;
+-                float v2 = fmaxf((float)iv.z * asc * ws.z, 0.0f); v2 = v2 * v2;
+-                float v3 = fmaxf((float)iv.w * asc * ws.w, 0.0f); v3 = v3 * v3;
++                float v0 = bf16r(ergo_w8_relu2((float)iv.x * asc * ws.x));
++                float v1 = bf16r(ergo_w8_relu2((float)iv.y * asc * ws.y));
++                float v2 = bf16r(ergo_w8_relu2((float)iv.z * asc * ws.z));
++                float v3 = bf16r(ergo_w8_relu2((float)iv.w * asc * ws.w));
+                 vals[slot * 4 + 0] = v0; vals[slot * 4 + 1] = v1;
+                 vals[slot * 4 + 2] = v2; vals[slot * 4 + 3] = v3;
+                 amax = fmaxf(amax, fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)));
+@@ -4565,10 +4572,10 @@
+         for (int c4 = tid; c4 < n4; c4 += 256) {
+             const int4 iv = src[c4];
+             const float4 ws = __ldg(wsrc + c4);
+-            float v0 = fmaxf((float)iv.x * asc * ws.x, 0.0f); v0 = v0 * v0;
+-            float v1 = fmaxf((float)iv.y * asc * ws.y, 0.0f); v1 = v1 * v1;
+-            float v2 = fmaxf((float)iv.z * asc * ws.z, 0.0f); v2 = v2 * v2;
+-            float v3 = fmaxf((float)iv.w * asc * ws.w, 0.0f); v3 = v3 * v3;
++            float v0 = bf16r(ergo_w8_relu2((float)iv.x * asc * ws.x));
++            float v1 = bf16r(ergo_w8_relu2((float)iv.y * asc * ws.y));
++            float v2 = bf16r(ergo_w8_relu2((float)iv.z * asc * ws.z));
++            float v3 = bf16r(ergo_w8_relu2((float)iv.w * asc * ws.w));
+             amax = fmaxf(amax, fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)));
+         }
+ #pragma unroll
+@@ -4589,10 +4596,10 @@
+         for (int c4 = tid; c4 < n4; c4 += 256) {
+             const int4 iv = src[c4];
+             const float4 ws = __ldg(wsrc + c4);
+-            float v0 = fmaxf((float)iv.x * asc * ws.x, 0.0f); v0 = v0 * v0;
+-            float v1 = fmaxf((float)iv.y * asc * ws.y, 0.0f); v1 = v1 * v1;
+-            float v2 = fmaxf((float)iv.z * asc * ws.z, 0.0f); v2 = v2 * v2;
+-            float v3 = fmaxf((float)iv.w * asc * ws.w, 0.0f); v3 = v3 * v3;
++            float v0 = bf16r(ergo_w8_relu2((float)iv.x * asc * ws.x));
++            float v1 = bf16r(ergo_w8_relu2((float)iv.y * asc * ws.y));
++            float v2 = bf16r(ergo_w8_relu2((float)iv.z * asc * ws.z));
++            float v3 = bf16r(ergo_w8_relu2((float)iv.w * asc * ws.w));
+             int8_t qb[4] = {
+                 (int8_t)max(-127, min(127, __float2int_rn(v0 * inv))),
+                 (int8_t)max(-127, min(127, __float2int_rn(v1 * inv))),
+@@ -4781,8 +4788,9 @@
+                 float v0 = (float)acc[i][j][2 * h + 0] * (rsc[i][h] * ws0);
+                 float v1 = (float)acc[i][j][2 * h + 1] * (rsc[i][h] * ws1);
+                 if constexpr (RELU2) {
+-                    v0 = v0 > 0.0f ? v0 * v0 : 0.0f;
+-                    v1 = v1 > 0.0f ? v1 * v1 : 0.0f;
++                    // Keep the same multiplication order as the unfused projection.
++                    v0 = ergo_w8_relu2((float)acc[i][j][2 * h + 0] * rsc[i][h] * ws0);
++                    v1 = ergo_w8_relu2((float)acc[i][j][2 * h + 1] * rsc[i][h] * ws1);
+                 }
+                 *reinterpret_cast<__nv_bfloat162*>(s_out + (rloc + h * 8) * SSTR + cloc) = __floats2bfloat162_rn(v0, v1);
+             }

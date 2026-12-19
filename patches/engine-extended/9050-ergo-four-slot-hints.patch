@@ -1,0 +1,145 @@
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -434,7 +434,7 @@
+         if (!r.promptOnly() and lone.fits(h, job)) return lone.run(h, job, began, false);
+         if (h.core.fills()) {
+             job.idle_hint = fill.prefixHint(h, job);
+-            job.idle_rechecked = false;
++            job.idle_checks_left = @intCast(@min(3, h.info_.lanes -| 1));
+             h.filling.append(h.gpa, job.lending()) catch return h.drop(job, "out of memory"); // its kept state lent until its first call
+             return true;
+         }
+--- a/zig/src/core/lane_host_fill.zig
++++ b/zig/src/core/lane_host_fill.zig
+@@ -22,13 +22,18 @@
+     return if (n < s.prompt_len) std.math.cast(u32, n) orelse 0 else 0;
+ }
+
+-/// A first call may have consumed another job's idle slot. Refresh positive
+-/// predictions once for the other lane; under further contention assume cold.
++/// Recheck positive predictions only after a competing first call. Cover
++/// one full wave of up to four lanes, then assume cold on further churn.
++/// A scheduler pick alone never probes. Only the real claim credits rows.
+ fn refreshHints(h: *const LaneHost) void {
+     for (h.filling.items) |j| {
+         if (j.fill_began or j.idle_hint == 0) continue;
+-        j.idle_hint = if (j.idle_rechecked) 0 else prefixHint(h, j);
+-        j.idle_rechecked = true;
++        if (j.idle_checks_left == 0) {
++            j.idle_hint = 0;
++            continue;
++        }
++        j.idle_checks_left -= 1;
++        j.idle_hint = prefixHint(h, j);
+     }
+ }
+
+--- a/zig/src/core/lane_host_idle_hint_test.zig
++++ b/zig/src/core/lane_host_idle_hint_test.zig
+@@ -21,6 +21,8 @@
+     settled_calls: usize = 0,
+     events: usize = 0,
+     first: api.Id = 0,
++    seen: [4]api.Id = @splat(0),
++    lane_count: u32 = 3,
+     cached: u32 = 0,
+
+     fn of(ptr: *anyopaque) *Probe {
+@@ -44,6 +46,7 @@
+         const p: *Probe = @ptrCast(@alignCast(ctx));
+         if (e.* != .prefilled) return;
+         if (p.events == 0) p.first = id;
++        if (p.events < p.seen.len) p.seen[p.events] = id;
+         p.events += 1;
+         if (id == 2) p.cached = e.prefilled;
+     }
+@@ -63,7 +66,7 @@
+     var clock: lanes.fake.FixedClock = .{};
+     var core = lanes.Engine.init(a, &cfg, .{ .ptr = &fake, .vtable = &vt }, clock.clock());
+     defer core.deinit();
+-    var host = Host.init(a, t.io, &core, .{ .lanes = 3 });
++    var host = Host.init(a, t.io, &core, .{ .lanes = probe.lane_count });
+     const cold: api.Request = .{ .prompt = ids[0..64], .max_tokens = 32, .drafts = false };
+     const hot: api.Request = .{ .prompt = probe.prompt, .max_tokens = 1, .drafts = false, .cache_key = probe.cache_key };
+     defer {
+@@ -236,21 +239,51 @@
+     }.check);
+ }
+
+-test "prefill service: idle scans are bounded even when several claims collide" {
+-    try scenario(.{}, struct {
+-        fn check(h: *Host, p: *Probe) !void {
+-            const another: api.Request = .{ .prompt = ids[0..32], .max_tokens = 1, .drafts = false };
+-            try h.engine().submit(3, &another, .{ .ctx = p, .event = Probe.event });
+-            try t.expect(h.admitOne());
+-            try t.expectEqual(64, fill.step(h, 0));
+-            try t.expectEqual(2, p.probes);
+-            try t.expectEqual(32, fill.step(h, 1));
+-            h.share.debt_ns = 1000;
+-            fill.run(h);
+-            try t.expectEqual(1, h.filling.items.len);
+-            try t.expectEqual(2, p.probes);
+-            try t.expectEqual(12, fill.step(h, 0));
+-            try t.expectEqual(4084, p.cached);
+-        }
+-    }.check);
+-}
++test "prefill service: idle scans stop after a lane wave even if arrivals recycle lanes" {
++    for ([_]u32{ 2, 3, 4, 8 }) |n| {
++        try scenario(.{ .lane_count = n }, struct {
++            fn check(h: *Host, p: *Probe) !void {
++                try t.expectEqual(64, fill.step(h, 0));
++                try t.expectEqual(2, p.probes);
++                h.engine().cancel(1);
++                @import("lane_host_end.zig").takeCancels(h);
++                const another: api.Request = .{ .prompt = ids[0..32], .max_tokens = 1, .drafts = false };
++                for (3..10) |id| {
++                    try h.engine().submit(@intCast(id), &another, .{ .ctx = p, .event = Probe.event });
++                    try t.expect(h.admitOne());
++                    try t.expectEqual(32, fill.step(h, 1));
++                    try t.expectEqual(@min(id, p.lane_count, 4), p.probes);
++                }
++                // The scheduled hint has expired. The real claim still pays only its own rows.
++                try t.expectEqual(1, h.filling.items.len);
++                try t.expectEqual(0, h.filling.items[0].idle_hint);
++                try t.expectEqual(12, fill.step(h, 0));
++                try t.expectEqual(4084, p.cached);
++            }
++        }.check);
++    }
++}
++
++test "prefill service: three independent hot tails precede a short cold miss on four lanes" {
++    const a_ids: [37000]u32 = @splat(11);
++    const b_ids: [37000]u32 = @splat(12);
++    const c_ids: [37000]u32 = @splat(13);
++    for ([_]fill.Share.Policy{ .stock, .fcfs }) |policy| {
++        try scenario(.{ .lane_count = 4, .policy = policy, .prompt = &a_ids, .hint = 36999, .actual = 36999 }, struct {
++            fn check(h: *Host, p: *Probe) !void {
++                const b: api.Request = .{ .prompt = &b_ids, .max_tokens = 8, .drafts = false };
++                const c: api.Request = .{ .prompt = &c_ids, .max_tokens = 8, .drafts = false };
++                try h.engine().submit(3, &b, .{ .ctx = p, .event = Probe.event });
++                try h.engine().submit(4, &c, .{ .ctx = p, .event = Probe.event });
++                while (h.admitOne()) {}
++                h.share.policy = p.policy;
++                fill.run(h);
++                // A cold claim here could otherwise evict the third hot prompt.
++                try t.expectEqualSlices(api.Id, &.{ 2, 3, 4, 1 }, &p.seen);
++                try t.expectEqual(6, p.probes); // 3 at admission, 2 after the first, 1 after the second
++                try t.expectEqual(3 * 36999, h.load.prefill_cache);
++                try t.expectEqual(67, h.load.prefill_compute);
++            }
++        }.check);
++    }
++}
+--- a/zig/src/core/lane_job.zig
++++ b/zig/src/core/lane_job.zig
+@@ -24,7 +24,7 @@
+     prefill_sent: bool = false, // a lone driver's prefilled event went out
+     fill_began: bool = false, // its first prompt chunk ran
+     idle_hint: u32 = 0, // scheduling only, never a credited cache hit
+-    idle_rechecked: bool = false, // one refresh at most after a competing claim
++    idle_checks_left: u2 = 0, // remaining positive rechecks on this admission
+     progress_rows: u32 = 0, // the most prompt rows a progress event has shown (return_progress requests)
+     submitted: i96 = 0,
+     admitted_ns: ?i96 = null, // first admission only, retained if a background pass later yields

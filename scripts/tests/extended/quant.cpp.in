@@ -1,0 +1,41 @@
+// Run the scalar CUDA epilogue under the host's IEEE round-to-nearest mode.
+#include <cfenv>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <initializer_list>
+
+float __bfloat162float(float x) { return x; }
+float __fmul_rn(float a, float b) { return a * b; }
+float __fdiv_rn(float a, float b) { return a / b; }
+
+int code(float value, float gmax) {
+    const int row = 0, tid = 0, K = 1;
+    const float src[1] = {value};
+    float scales[1] = {};
+    int8_t dst[1] = {};
+    /*EPILOGUE*/
+    return dst[0];
+}
+
+int main() {
+    if (std::fegetround() != FE_TONEAREST || code(0, 0) || code(0, 1)) return 2;
+    int bad = 0, tested = 0;
+    for (int shift : {-133, -130, -80, -12, 115, 120})
+    for (int m = 1; m < 256; m++)
+    for (int dx = 0; dx <= 10; dx++)
+    for (int n = 1; n < 256; n++) {
+        // BF16 inputs with |x| <= peak, including subnormals and very large peaks.
+        const int denom = m << dx;
+        if (n > denom || (shift - dx < -133 && n % (1 << (-133 - shift + dx)))) continue;
+        const int quotient = 127 * n / denom, twice_rem = 2 * (127 * n % denom);
+        const int expected = quotient + (twice_rem > denom || (twice_rem == denom && (quotient & 1)));
+        for (int sign : {-1, 1}) {
+            const int q = code(std::ldexp(float(sign * n), shift - dx), std::ldexp(float(m), shift));
+            bad += q != sign * expected;
+            ++tested;
+        }
+    }
+    std::printf("Q8 mismatches %d/%d\n", bad, tested);
+    return bad != 0;
+}

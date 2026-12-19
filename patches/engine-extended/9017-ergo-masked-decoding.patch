@@ -1,0 +1,518 @@
+--- a/zig/src/families/ergo/engine.zig
++++ b/zig/src/families/ergo/engine.zig
+@@ -3,6 +3,8 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const tp = @import("tp");
++const lanes = @import("lanes");
++const masked = @import("masked_head.zig");
+ const load_ = @import("load.zig");
+ const fwd = @import("forward.zig");
+ const dspark = @import("dspark.zig");
+@@ -47,6 +49,7 @@
+     ids: [fwd.MAX_DECODE_ROWS]i32 = undefined,
+     sampled: [fwd.MAX_DECODE_ROWS]u32 = undefined,
+     words: std.ArrayList(i64) = .empty,
++    masked_rows: masked.Rows = .{},
+     nuc_fast_rounds: u64 = 0,
+     nuc_fast_fb_rounds: u64 = 0,
+     nuc_fast_rows: u64 = 0,
+@@ -121,6 +124,7 @@
+     pub fn deinit(e: *Engine) void {
+         const gpa = e.gpa;
+         e.words.deinit(gpa);
++        e.masked_rows.deinit(gpa);
+         if (e.dr) |dr| dr.deinit();
+         e.model.deinit();
+         e.w.deinit();
+@@ -348,12 +352,16 @@
+         }
+     }
+
+-    pub fn promptChunk(e: *Engine, slot: u32, p0: usize, tokens: []const i64, head_mode: fwd.HeadMode, sample_rule: ?cuda.sample.Rule, sample_meta: i32) !void {
++    fn runPrompt(e: *Engine, slot: u32, p0: usize, tokens: []const i64, head_mode: fwd.HeadMode) !void {
+         e.words.clearRetainingCapacity();
+         try e.words.appendSlice(e.gpa, &.{ @backingInt(Op.prompt), @intCast(tokens.len), slot, @intCast(p0), @intFromEnum(head_mode) });
+         try e.words.appendSlice(e.gpa, tokens);
+         try e.send(e.words.items);
+         try e.model.prefillChunk(e.s, slot, p0, tokens, head_mode);
++    }
++
++    pub fn promptChunk(e: *Engine, slot: u32, p0: usize, tokens: []const i64, head_mode: fwd.HeadMode, sample_rule: ?cuda.sample.Rule, sample_meta: i32) !void {
++        try e.runPrompt(slot, p0, tokens, head_mode);
+         switch (head_mode) {
+             .none => {
+                 // Keep GPU stream pipelined across consecutive 4K chunks when pinned PrefillStage ring is available!
+@@ -367,6 +375,64 @@
+             },
+             .dist_sample, .dist_nucleus, .dist_pure_t, .dist_pure_t_rej, .dist_nucleus_rej => unreachable,
+         }
++    }
++
++    pub fn validateMask(e: *const Engine, mask: []const u32) !void {
++        try masked.validateMask(e.w.cfg.vocab_size, mask);
++    }
++
++    pub fn discardMasked(e: *Engine, slot: u32) void {
++        e.masked_rows.discard(slot);
++    }
++
++    fn checkMaskedInput(e: *const Engine, p0: usize, tokens: []const i64) !void {
++        const vocab = e.w.cfg.vocab_size;
++        const world = e.w.world;
++        if (e.w.rank != 0 or world == 0 or vocab % world != 0 or e.w.view.local_vocab != vocab / world) return error.BadWorld;
++        if (tokens.len == 0 or tokens.len > fwd.MAX_ROWS) return error.BadRows;
++        if (p0 >= e.context or tokens.len >= e.context - p0) return error.BadPosition;
++        for (tokens) |token| if (token < 0 or token >= vocab) return error.BadToken;
++    }
++
++    // Only one head row is legal here. For one row the BF16 AllGather's
++    // [rank][row][local_vocab] layout is already in global token order,
++    // including when the regular sampler would run its unpack kernel.
++    fn downloadMasked(e: *Engine, dst: []u16) !void {
++        try e.s.synchronize();
++        if (e.model.roce_multi) |rm| {
++            if (rm.zeroCopyPartialRecv()) |pair| return masked.copyMapped(dst, e.model.b.recv, pair, rm.zc_mapping);
++        }
++        try cuda.memory.download(e.d, e.model.b.recv, std.mem.sliceAsBytes(dst));
++    }
++
++    /// The final prompt chunk computes one head row. Copy it before another
++    /// slot can reuse the device buffer. The matcher supplies its mask later.
++    pub fn promptMasked(e: *Engine, slot: u32, p0: usize, tokens: []const i64) !void {
++        e.discardMasked(slot);
++        try e.checkMaskedInput(p0, tokens);
++        const entry = try e.masked_rows.begin(e.gpa, e.model.slots, slot, e.w.cfg.vocab_size);
++        try e.runPrompt(slot, p0, tokens, .logits_bf16);
++        try e.downloadMasked(entry.logits);
++        entry.ready = p0 + tokens.len;
++    }
++
++    pub fn firstMasked(e: *Engine, slot: u32, position: u64, mask: []const u32, settings: ?lanes.Sampling) !u32 {
++        return e.masked_rows.take(e.gpa, slot, position, mask, settings);
++    }
++
++    /// Reuse the regular full-logit TP plan; no rank samples ahead of the mask.
++    pub fn forwardMasked(e: *Engine, row: fwd.Row, mask: []const u32, settings: ?lanes.Sampling) !u32 {
++        e.discardMasked(row.slot);
++        if (row.tree_mask != 0) return error.BadRows;
++        try e.checkMaskedInput(row.pos, &.{row.token});
++        try e.validateMask(mask);
++        const entry = try e.masked_rows.begin(e.gpa, e.model.slots, row.slot, e.w.cfg.vocab_size);
++        try e.send(&.{ @backingInt(Op.forward), 1, @backingInt(fwd.HeadMode.logits_bf16), row.slot, row.pos, row.token });
++        try e.model.decode(e.s, &.{row}, .logits_bf16);
++        try e.downloadMasked(entry.logits);
++        const position = @as(u64, row.pos) + 1;
++        entry.ready = position;
++        return e.firstMasked(row.slot, position, mask, settings);
+     }
+
+     pub fn copyPrefix(e: *Engine, src_slot: u32, dst_slot: u32, at: usize) !void {
+--- /dev/null
++++ b/zig/src/families/ergo/masked_head.zig
+@@ -0,0 +1,230 @@
++//! Rank-zero host draws over a single BF16 AllGather. No rows are allocated on the ordinary path.
++const std = @import("std");
++const lanes = @import("lanes");
++const testing = std.testing;
++
++const Allocator = std.mem.Allocator;
++
++/// The optional RoCE ring maps its partial and receive buffers from a
++/// single registered host allocation. Their device and CPU aliases may
++/// differ. The caller synchronizes the producing stream before this copy.
++pub fn copyMapped(dst: []u16, recv: u64, pair: [2]u64, mapping: ?[]const u8) !void {
++    const host = mapping orelse return error.BadReceiveBuffer;
++    if (recv != pair[1] or recv < pair[0]) return error.BadReceiveBuffer;
++    const offset = recv - pair[0];
++    const bytes = std.mem.sliceAsBytes(dst);
++    if (offset > host.len or bytes.len > host.len - offset) return error.BadReceiveBuffer;
++    @memcpy(bytes, host[offset..][0..bytes.len]);
++}
++
++/// Only a deferred grammar (e.g. inside a thinking block) may omit a mask.
++/// A supplied mask always covers exactly the model's vocabulary.
++pub fn validateMask(vocab: usize, mask: []const u32) !void {
++    if (vocab == 0 or vocab > std.math.maxInt(u32)) return error.BadMask;
++    if (mask.len == 0) return;
++    if (mask.len != (vocab - 1) / 32 + 1) return error.BadMask;
++    const tail: u5 = @truncate(vocab);
++    if (tail != 0 and mask[mask.len - 1] >> tail != 0) return error.BadMask;
++    for (mask) |bits| if (bits != 0) return;
++    return error.NoAllowedToken;
++}
++
++// For wide top-k, avoid inserting each candidate into a sorted k-element
++// buffer. Pass the allowed candidates in ID order to the keyed heap/sort path.
++// Ordinary greedy and k<=128 draws retain their allocation-free implementation.
++fn drawMasked(a: Allocator, logits: []const u16, settings: ?lanes.Sampling, position: u64, mask: []const u32) !u32 {
++    if (settings == null or settings.?.temperature <= 0 or settings.?.top_k <= 512)
++        return lanes.sampling_row.draw(a, logits, settings, position, mask);
++    const row = try lanes.sampling_row.scan(logits, mask);
++    if (row.allowed == 0) return error.NoAllowedToken;
++    const values = try a.alloc(f64, row.allowed);
++    defer a.free(values);
++    const ids = try a.alloc(u64, row.allowed);
++    defer a.free(ids);
++    var n: usize = 0;
++    if (mask.len == 0) {
++        for (logits, 0..) |word, id| {
++            values[id] = lanes.sampling_row.value(word);
++            ids[id] = id;
++        }
++        n = logits.len;
++    } else for (mask, 0..) |bits, w| {
++        var left = bits;
++        while (left != 0) : (left &= left - 1) {
++            const id = w * 32 + @as(usize, @ctz(left));
++            if (n == row.allowed or id >= logits.len) return error.BadMask;
++            values[n] = lanes.sampling_row.value(logits[id]);
++            ids[n] = id;
++            n += 1;
++        }
++    }
++    if (n != row.allowed) return error.BadMask;
++    return @intCast(try lanes.sampling.choose(a, values, ids, position, settings.?));
++}
++
++const Entry = struct {
++    logits: []u16 = &.{},
++    ready: ?u64 = null,
++};
++
++/// The device head is shared across slots. Keep a host row per active slot,
++/// reusing its storage for subsequent decodes but never its readiness.
++pub const Rows = struct {
++    entries: []Entry = &.{},
++
++    pub fn deinit(rows: *Rows, a: Allocator) void {
++        for (rows.entries) |entry| a.free(entry.logits);
++        a.free(rows.entries);
++        rows.* = .{};
++    }
++
++    pub fn discard(rows: *Rows, slot: u32) void {
++        if (slot < rows.entries.len) rows.entries[slot].ready = null;
++    }
++
++    /// Allocate before dispatch. A failed forward or transfer leaves no drawable logits.
++    pub fn begin(rows: *Rows, a: Allocator, slots: usize, slot: u32, vocab: usize) !*Entry {
++        if (slot >= slots) return error.BadSlot;
++        if (vocab == 0 or vocab > std.math.maxInt(u32)) return error.BadVocab;
++        if (rows.entries.len == 0) {
++            rows.entries = try a.alloc(Entry, slots);
++            @memset(rows.entries, .{});
++        }
++        if (rows.entries.len != slots) return error.BadSlot;
++        const entry = &rows.entries[slot];
++        entry.ready = null;
++        if (entry.logits.len == 0) entry.logits = try a.alloc(u16, vocab);
++        if (entry.logits.len != vocab) return error.BadVocab;
++        return entry;
++    }
++
++    pub fn take(rows: *Rows, a: Allocator, slot: u32, position: u64, mask: []const u32, settings: ?lanes.Sampling) !u32 {
++        if (slot >= rows.entries.len) return error.MissingMaskedLogits;
++        const entry = &rows.entries[slot];
++        const ready = entry.ready orelse return error.MissingMaskedLogits;
++        entry.ready = null;
++        if (ready != position) return error.BadPosition;
++        try validateMask(entry.logits.len, mask);
++        const token = try drawMasked(a, entry.logits, settings, position, mask);
++        if (token >= entry.logits.len or (mask.len != 0 and !lanes.grammar.allows(mask, token))) return error.NoAllowedToken;
++        return token;
++    }
++};
++
++test "ergo masked validates grammar width, padding bits and empty sets" {
++    try validateMask(33, &.{});
++    try validateMask(33, &.{ 0, 1 });
++    try validateMask(32, &.{0x80000000});
++    try testing.expectError(error.BadMask, validateMask(0, &.{}));
++    try testing.expectError(error.BadMask, validateMask(33, &.{1}));
++    try testing.expectError(error.BadMask, validateMask(32, &.{ 0, 1 }));
++    try testing.expectError(error.BadMask, validateMask(33, &.{ 1, 2 }));
++    try testing.expectError(error.NoAllowedToken, validateMask(33, &.{ 0, 0 }));
++}
++
++test "ergo masked one-shot prefill rows survive interleaved slots and fail closed" {
++    const a = testing.allocator;
++    var rows: Rows = .{};
++    defer rows.deinit(a);
++    try testing.expectError(error.MissingMaskedLogits, rows.take(a, 0, 2, &.{2}, null));
++    try testing.expectError(error.BadSlot, rows.begin(a, 2, 2, 4));
++    const left = try rows.begin(a, 2, 0, 4);
++    @memcpy(left.logits, &[_]u16{ 0x4100, 0x3f80, 0x4000, 0 });
++    left.ready = 4097;
++    const right = try rows.begin(a, 2, 1, 4);
++    @memcpy(right.logits, &[_]u16{ 0, 0x4000, 0x3f80, 0x4100 });
++    right.ready = 2;
++    try testing.expectEqual(1, try rows.take(a, 1, 2, &.{6}, null));
++    try testing.expectEqual(2, try rows.take(a, 0, 4097, &.{6}, null));
++    try testing.expectError(error.MissingMaskedLogits, rows.take(a, 0, 4097, &.{6}, null));
++    right.ready = 3;
++    try testing.expectError(error.BadPosition, rows.take(a, 1, 2, &.{6}, null));
++    try testing.expectError(error.MissingMaskedLogits, rows.take(a, 1, 3, &.{6}, null));
++    left.ready = 4;
++    rows.discard(0);
++    rows.discard(2);
++    try testing.expectError(error.MissingMaskedLogits, rows.take(a, 0, 4, &.{6}, null));
++    left.ready = 5;
++    _ = try rows.begin(a, 2, 0, 4);
++    try testing.expectError(error.MissingMaskedLogits, rows.take(a, 0, 5, &.{6}, null));
++    right.ready = 5;
++    try testing.expectError(error.BadMask, rows.take(a, 1, 5, &.{16}, null));
++    try testing.expectError(error.MissingMaskedLogits, rows.take(a, 1, 5, &.{6}, null));
++    right.ready = 5;
++    try testing.expectEqual(3, try rows.take(a, 1, 5, &.{}, null)); // deferred until thinking ends
++    right.logits[0] = 0x7fc0;
++    right.ready = 6;
++    try testing.expectError(error.NonfiniteLogits, rows.take(a, 1, 6, &.{6}, null));
++    try testing.expectError(error.MissingMaskedLogits, rows.take(a, 1, 6, &.{6}, null));
++}
++
++test "ergo masked keyed draws span four rank shards and keep low-id ties" {
++    const a = testing.allocator;
++    var rows: Rows = .{};
++    defer rows.deinit(a);
++    const vocab = 262144;
++    const entry = try rows.begin(a, 1, 0, vocab);
++    @memset(entry.logits, 0);
++    entry.logits[0] = 0x4180; // disallowed global maximum
++    const mask = try a.alloc(u32, vocab / 32);
++    defer a.free(mask);
++    @memset(mask, 0);
++    for ([_]usize{ 65535, 65536, 131072, 262143 }) |id| {
++        entry.logits[id] = 0x4000;
++        mask[id / 32] |= @as(u32, 1) << @intCast(id % 32);
++    }
++    entry.ready = 9;
++    try testing.expectEqual(65535, try rows.take(a, 0, 9, mask, null));
++    for ([_]u32{ 0, 3 }) |k| {
++        const settings: lanes.Sampling = .{ .seed = 7, .temperature = 0.7, .top_k = k, .top_p = 1 };
++        for ([_]u64{ 10, 11, 262143 }) |pos| {
++            const expected = try lanes.sampling_row.draw(a, entry.logits, settings, pos, mask);
++            entry.ready = pos;
++            const token = try rows.take(a, 0, pos, mask, settings);
++            try testing.expectEqual(expected, token);
++            try testing.expect(lanes.grammar.allows(mask, token));
++        }
++    }
++}
++
++test "ergo masked mapped RoCE receive supports host aliases and checks the complete span" {
++    const source = [_]u16{ 0x1111, 0x2222, 0x3333, 0x4444 };
++    const raw = std.mem.sliceAsBytes(&source);
++    var dest: [2]u16 = undefined;
++    try copyMapped(&dest, 0x2004, .{ 0x2000, 0x2004 }, raw);
++    try testing.expectEqualSlices(u16, source[2..], &dest);
++    try testing.expectError(error.BadReceiveBuffer, copyMapped(&dest, 0x2004, .{ 0x2000, 0x2004 }, null));
++    try testing.expectError(error.BadReceiveBuffer, copyMapped(&dest, 0x2004, .{ 0x2000, 0x2004 }, raw[0..7]));
++    try testing.expectError(error.BadReceiveBuffer, copyMapped(&dest, 0x2004, .{ 0x2000, 0x2002 }, raw));
++    try testing.expectError(error.BadReceiveBuffer, copyMapped(&dest, 0x1ffe, .{ 0x2000, 0x1ffe }, raw));
++    try testing.expectError(error.BadReceiveBuffer, copyMapped(&dest, 0x200a, .{ 0x2000, 0x200a }, raw));
++}
++
++fn exerciseAllocation(a: Allocator) !void {
++    var rows: Rows = .{};
++    defer rows.deinit(a);
++    for (0..2) |i| {
++        const entry = try rows.begin(a, 2, @intCast(i), 4);
++        @memset(entry.logits, 0);
++        entry.ready = 5;
++    }
++    _ = try rows.take(a, 1, 5, &.{7}, .{ .seed = 123, .top_k = 0 });
++}
++
++test "ergo masked allocation failures release slot and sampler storage" {
++    try testing.checkAllAllocationFailures(testing.allocator, exerciseAllocation, .{});
++}
++
++test "ergo masked wide top-k matches keyed draws with ties and sparse masks" {
++    var logits: [2048]u16 = undefined;
++    for (&logits, 0..) |*v, i| v.* = @intCast(0x4000 + i / 3);
++    const a = testing.allocator;
++    for ([_]u32{ 129, 256, 512, 513, 1023, 2000 }) |k| {
++        const settings: lanes.Sampling = .{ .temperature = 0.81, .seed = 123, .top_p = 0.94, .top_k = k };
++        const masks: [64]u32 = @splat(0xbbbb5555);
++        for ([_][]const u32{ &.{}, &masks }) |mask| {
++            const expected = try lanes.sampling_row.draw(a, &logits, settings, 131, mask);
++            try testing.expectEqual(expected, try drawMasked(a, &logits, settings, 131, mask));
++        }
++    }
++}
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -124,6 +124,7 @@
+     free: u32,
+     failed: std.atomic.Value(bool) = .init(false),
+     prefixes: prefix.Cache = .{},
++    structured: bool = false,
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+     costs: [max_window]lanes.config.Cost = undefined,
+@@ -277,27 +278,34 @@
+         l.prefixes.flush(l.gpa, retain, dropped, bytes);
+     }
+
++    const plain_table: be.Backend.VTable = .{
++        .prefill = prefillFn,
++        .prefill_step = prefillStepFn,
++        .first = firstFn,
++        .queue = queueFn,
++        .read = readFn,
++        .verify = verifyFn,
++        .keep = keepFn,
++        .draft = draftFn,
++        .held_depth = heldDepthFn,
++        .probabilities = probabilitiesFn,
++        .tree = treeFn,
++        .release = releaseFn,
++        .reports_fill = true,
++    };
++    const structured_table = blk: {
++        var table = plain_table;
++        table.first_masked = firstMaskedFn;
++        break :blk table;
++    };
++
+     pub fn backend(l: *Lanes) be.Backend {
+         return .{
+             .ptr = l,
+             .idle_flush = if (l.prefixes.enabled) .{ .ctx = l, .run = flushPrefix } else null,
+             .first_before_draft = true,
+             .lazy_tree = true,
+-            .vtable = &.{
+-                .prefill = prefillFn,
+-                .prefill_step = prefillStepFn,
+-                .first = firstFn,
+-                .queue = queueFn,
+-                .read = readFn,
+-                .verify = verifyFn,
+-                .keep = keepFn,
+-                .draft = draftFn,
+-                .held_depth = heldDepthFn,
+-                .probabilities = probabilitiesFn,
+-                .tree = treeFn,
+-                .release = releaseFn,
+-                .reports_fill = true,
+-            },
++            .vtable = if (l.structured) &structured_table else &plain_table,
+         };
+     }
+
+@@ -942,6 +950,8 @@
+     fn ensureLane(l: *Lanes, s: *lanes.Stream) !*Lane {
+         const ids = s.prompt();
+         if (ids.len == 0 or ids.len + s.max_new > l.e.context) return error.PromptTooLong;
++        // A grammar window must never carry unchecked held/copy/tree proposals.
++        if (s.grammar != null) s.drafts = false;
+         const gop = try l.lanes.getOrPut(l.gpa, s);
+         if (!gop.found_existing) {
+             s.cached = 0;
+@@ -972,12 +982,17 @@
+         const head_mode: fwd.HeadMode = if (!last) .none else if (greedy) .argmax else .logits_bf16;
+         const rule: ?cuda.sample.Rule = if (last and !greedy) cuda.sample.rule(s.sampling.?) else null;
+         const meta: i32 = @intCast(ids.len - 1);
+-        l.e.promptChunk(lane.slot, at, toks[0..n], head_mode, rule, meta) catch |err| {
++        const masked = last and s.grammar != null;
++        const launch = if (masked)
++            l.e.promptMasked(lane.slot, at, toks[0..n])
++        else
++            l.e.promptChunk(lane.slot, at, toks[0..n], head_mode, rule, meta);
++        launch catch |err| {
+             l.poison(err);
+             return err;
+         };
+         lane.progress.verified(at + n, 0);
+-        if (last) {
++        if (last and !masked) {
+             const tok: u32 = if (greedy) @intCast(l.e.ids[0]) else l.e.sampled[0];
+             lane.first_handle = l.take(tok);
+         }
+@@ -1145,7 +1160,20 @@
+         if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
+         if (position != s.prompt_len) return error.PositionMismatch;
+         const lane = l.lanes.get(s) orelse return error.UnknownStream;
++        if (s.grammar) |g| {
++            if (g.active) return error.MissingGrammarMask;
++            return l.take(try l.e.firstMasked(lane.slot, position, &.{}, s.sampling));
++        }
+         return lane.first_handle;
++    }
++
++    fn firstMaskedFn(p: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
++        const l = of(p);
++        if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
++        if (position != s.prompt_len) return error.PositionMismatch;
++        const lane = l.lanes.get(s) orelse return error.UnknownStream;
++        if (s.grammar == null or !s.grammar.?.active or mask.len == 0) return error.MissingGrammarMask;
++        return l.take(try l.e.firstMasked(lane.slot, position, mask, s.sampling));
+     }
+
+     fn queueFn(_: *anyopaque, _: *lanes.Stream, _: be.Feed, _: u64) anyerror!u64 {
+@@ -1163,6 +1191,48 @@
+         const l = of(p);
+         try l.ensureDraftSynced();
+         try l.flushPendingRelocs();
++        if (out.len != windows.len) return error.InvalidGrammarWindow;
++        // Validate all rows before dispatching any rank. A deferred thought is
++        // the only structured row allowed to arrive without a vocabulary mask.
++        for (windows, out) |w, o| {
++            const g = w.stream.grammar orelse {
++                if (w.masks.len != 0) return error.InvalidGrammarWindow;
++                continue;
++            };
++            if (w.rows() != 1 or w.positions.len != 1 or w.positions[0] == 0 or
++                w.positions[0] >= l.e.context or w.pending >= l.e.w.cfg.vocab_size or o.sampled.len != 1 or !l.lanes.contains(w.stream))
++                return error.InvalidGrammarWindow;
++            if (g.active != (w.masks.len != 0)) return error.MissingGrammarMask;
++            try l.e.validateMask(w.masks);
++        }
++        // Consume the previous group's host outputs before reusing the TP head.
++        var start: usize = 0;
++        for (windows, 0..) |w, i| {
++            if (w.stream.grammar == null) continue;
++            if (i > start) try l.verifyPlain(windows[start..i], out[start..i]);
++            try l.verifyMasked(w, &out[i]);
++            start = i + 1;
++        }
++        if (start < windows.len) try l.verifyPlain(windows[start..], out[start..]);
++    }
++
++    fn verifyMasked(l: *Lanes, w: be.Window, o: *be.Verified) !void {
++        const lane = l.lanes.getPtr(w.stream) orelse return error.UnknownStream;
++        const pos: u32 = @intCast(w.positions[0] - 1);
++        const row: fwd.Row = .{ .slot = lane.slot, .pos = pos, .token = @intCast(w.pending), .rope_pos = pos, .tree_mask = 0 };
++        o.sampled[0] = l.e.forwardMasked(row, w.masks, w.stream.sampling) catch |err| {
++            switch (err) {
++                error.NoAllowedToken, error.BadMask => {},
++                else => l.poison(err),
++            }
++            return err;
++        };
++        lane.last_granted = 0;
++        lane.progress.verified(pos, 1);
++        lane.has_verified = true;
++    }
++
++    fn verifyPlain(l: *Lanes, windows: []const be.Window, out: []be.Verified) anyerror!void {
+         var rows: [fwd.MAX_DECODE_ROWS]fwd.Row = undefined;
+         var rules: [fwd.MAX_DECODE_ROWS]cuda.sample.Rule = undefined;
+         var metas: [fwd.MAX_DECODE_ROWS]i32 = undefined;
+@@ -2085,6 +2155,7 @@
+         const l = of(p);
+         l.ensureDraftSynced() catch |err| l.poison(err);
+         const kv = l.lanes.fetchRemove(s) orelse return;
++        if (s.grammar != null) l.e.discardMasked(kv.value.slot);
+         l.prefixes.save(l.gpa, kv.value.slot, kv.value.filled, kv.value.progress, s);
+         l.free |= @as(u32, 1) << @intCast(kv.value.slot);
+     }
+@@ -2171,6 +2242,7 @@
+             .io = io,
+             .e = e,
+             .free = if (su.slots == 32) ~@as(u32, 0) else (@as(u32, 1) << @intCast(su.slots)) - 1,
++            .structured = std.mem.eql(u8, envGet("TF_ERGO_STRUCTURED") orelse "", "1"),
+             .prefixes = .{
+                 .enabled = std.mem.eql(u8, envGet("TF_ERGO_PREFIX_REUSE") orelse "", "1"),
+                 .local_ring = fwd.LOCAL_RING,

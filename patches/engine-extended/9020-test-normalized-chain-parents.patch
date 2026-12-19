@@ -1,0 +1,38 @@
+--- a/zig/src/core/lanes/fill_test.zig
++++ b/zig/src/core/lanes/fill_test.zig
+@@ -118,7 +118,15 @@
+         try std.testing.expectEqual(c, p.count());
+         try std.testing.expectEqual(@min(t.held, c), p.held);
+         try std.testing.expectEqualSlices(u32, t.tokens[0 .. c - @min(t.held, c)], p.tokens);
+-        if (c == 0) try std.testing.expect(p.parents == null) else try std.testing.expectEqualSlices(i32, t.parents[0..c], p.parents.?);
++        // A cut leaving a linear prefix stores no parent array. Expand
++        // that implicit chain and still check every original edge.
++        const expected = t.parents[0..c];
++        if (p.parents) |actual| {
++            try std.testing.expect(!@import("accept.zig").isChain(expected));
++            try std.testing.expectEqualSlices(i32, expected, actual);
++        } else {
++            for (expected, 0..) |parent, i| try std.testing.expectEqual(@as(i32, @intCast(i)) - 1, parent);
++        }
+         try std.testing.expectEqual(@as(u32, if (c > 3) 4 else 0), p.branch_from);
+     };
+ }
+--- a/zig/src/core/lanes/fill_trim_test.zig
++++ b/zig/src/core/lanes/fill_trim_test.zig
+@@ -41,7 +41,15 @@
+         try std.testing.expectEqual(count, p.count());
+         try std.testing.expectEqual(@min(held, count), p.held);
+         try std.testing.expectEqualSlices(u32, tokens[held .. held + count - @min(held, count)], p.tokens);
+-        if (count > 0) try std.testing.expectEqualSlices(i32, parents[0..count], p.parents.?);
++        // A cut leaving a linear prefix stores no parent array. Expand
++        // that implicit chain and still check every original edge.
++        const expected = parents[0..count];
++        if (p.parents) |actual| {
++            try std.testing.expect(!@import("accept.zig").isChain(expected));
++            try std.testing.expectEqualSlices(i32, expected, actual);
++        } else {
++            for (expected, 0..) |parent, i| try std.testing.expectEqual(@as(i32, @intCast(i)) - 1, parent);
++        }
+         try std.testing.expectEqual(@as(u32, if (count >= 4) 4 else 0), p.branch_from);
+         try std.testing.expect(p.tried);
+         const built = try win.build(&engine, p, false);

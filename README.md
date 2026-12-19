@@ -148,6 +148,8 @@ Override via environment variables, `.env`, or `scripts/local.sh` (defaults in [
 | `DSPARK_DIR` | `$HOME/models/hf/Ergo-dspark` | Local `Ergo-dspark` speculative drafter path on `spark1` (exported over NFS to `spark2`..`spark4`) |
 | `TF_ERGO_KV5` | `1` | 5-bit Hadamard-rotated KV cache (`1` by default for `mul1`; `0` for FP8 KV) |
 | `ERGO_MCG` | `0` | Legacy `mcg` codebook opt-in (`--mcg` or `ERGO_MCG=1`) |
+| `ERGO_EXTENDED` | `0` | Opt into the [extended mul1 engine](docker/extended.md) with Zig 0.17.1, BF16 QKV and structured tools. Defaults to 4 × 262144, FP8 KV and W8A8 prefill off. |
+| `ERGO_PREFIX` | `off` | With `ERGO_EXTENDED=1`, set `single-domain` to share idle prefixes and local KV snapshots across requests in **one trusted domain**. |
 | `WORKER` / `WORKER2` / `WORKER3` | `spark2` / `spark3` / `spark4` | SSH targets for ranks 1..3 |
 | `MASTER_ADDR` / `NFS_SERVER` | `10.80.0.1` | Head Spark (`spark1`) ConnectX-7 IPv4 address for TP=4 master & NFS |
 | `SOCKET_IFNAME` / `NCCL_IB_HCA` | `enp1s0f1np1` / `rocep1s0f1,roceP2p1s0f1` | ConnectX-7 network interface & RDMA HCAs (use `f0` names if cabled on port 0) |
@@ -157,9 +159,10 @@ Override via environment variables, `.env`, or `scripts/local.sh` (defaults in [
 
 ## Repository Structure
 
-- `docker/Dockerfile` — builds patched TensorFold (`sm_121`, `-Dtp-nvcc` for 4-rank RoCE, Zig 0.17.0, CUDA 13.3, xgrammar, rdma-core)
+- `docker/Dockerfile` — builds patched TensorFold (`sm_121`, `-Dtp-nvcc` for 4-rank RoCE, Zig 0.17.0 or 0.17.1, CUDA 13.3, xgrammar, rdma-core)
 - `patches/engine/` — 38 ordered base git patches applied to pinned upstream `TF_REF` (used directly for opt-in `--mcg`)
 - `patches/engine-mul1/` — 17 `mul1`-specific patches (`0001..0017`) applied on top of `patches/engine/` by default
+- `patches/engine-extended/` — optional [TP4 fixes, tests and rollout notes](docker/extended.md) for `mul1`
 - `scripts/` — `banner.sh`, `config.sh`, `nodes.sh`, `prepare.sh`, `switchless.sh`, `memavail.sh`, `local.sh.example`, `tests/run.sh`
 - `templates/ergo.jinja` — official Ergo chat template (`<ctrl1>..<ctrl4>` thinking & tool calling)
 - `start.sh` / `start-switchless.sh` / `stop.sh` — TP=4 cluster lifecycle (switched ConnectX-7 RoCE v2 or switchless QSFP ring / LAN) + NFS
@@ -170,7 +173,7 @@ Override via environment variables, `.env`, or `scripts/local.sh` (defaults in [
 
 ### MiaAI-Lab
 
-All engine patches (`patches/engine/` and `patches/engine-mul1/`), TP=4 cluster orchestration scripts (`start.sh`, `start-switchless.sh`, `stop.sh`, `scripts/`), and the [`Mia-AiLab/Ergo-1.1T-EXL3-v2-2.5bpw`](https://huggingface.co/Mia-AiLab/Ergo-1.1T-EXL3-v2-2.5bpw) quantization were developed by **[MiaAI-Lab](https://github.com/MiaAI-Lab)**:
+The original engine patches (`patches/engine/` and `patches/engine-mul1/`), TP=4 cluster orchestration scripts (`start.sh`, `start-switchless.sh`, `stop.sh`, `scripts/`), and the [`Mia-AiLab/Ergo-1.1T-EXL3-v2-2.5bpw`](https://huggingface.co/Mia-AiLab/Ergo-1.1T-EXL3-v2-2.5bpw) quantization were developed by **[MiaAI-Lab](https://github.com/MiaAI-Lab)**:
 
 - **Native Ergo CUDA TP=4 Engine (`patches/engine/`, 38 patches)**: Native Zig + CUDA Ergo family (`3:1` local sliding-window / global NoPE attention), 5-bit Hadamard-rotated KV cache (`TF_ERGO_KV5=1`), per-row Q8 dense projections + `lm_head`, `Ergo-dspark` 5-layer Q8 drafter with 64K `rotS8` KV and adaptive depth, and dual-HCA ConnectX-7 RoCE v2 collectives.
 - **`mul1` EXL3 MoE & Decode/Prefill Optimizations (`patches/engine-mul1/`, 17 patches)**: Unified hidden-striped TP=4 EXL3 (`K2=5` `2.5 bpw` and `K2=6` `3.0 bpw` `mul1`), hybrid DP + Stream-K decode, FP8-TC EXL3 prefill, and `C1` draft/verify optimizations.
@@ -181,7 +184,7 @@ All engine patches (`patches/engine/` and `patches/engine-mul1/`), TP=4 cluster 
 - **[TensorFold](https://github.com/ashhart/TensorFold)** ([ashhart](https://github.com/ashhart) & contributors) — native Zig + CUDA inference engine (`tensorfold-native`, base commit `bf1a2eb229fc`), RoCE v2 transport, and OpenAI/Anthropic-compatible HTTP server.
 - **[ExLlamaV3](https://github.com/turboderp-org/exllamav3)** ([turboderp](https://github.com/turboderp) & contributors) — EXL3 quantization format and `mul1` / `mcg` codebooks.
 - **[XGrammar](https://github.com/mlc-ai/xgrammar)** (`v0.2.8`, Apache-2.0, [MLC AI](https://github.com/mlc-ai)) — constrained structured-output and grammar-guided decoding.
-- **[Zig](https://ziglang.org/)** (`0.17.0`, Zig Software Foundation & contributors) — compiler and build system for `tensorfold-native` and embedded CUDA fatbins.
+- **[Zig](https://ziglang.org/)** (`0.17.0` and `0.17.1`, Zig Software Foundation & contributors) — compiler and build system for `tensorfold-native` and embedded CUDA fatbins.
 - **NVIDIA** — DGX Spark (GB10 `sm_121`), CUDA Toolkit (`13.3.1`), NCCL, ConnectX-7 RoCE v2, and `rdma-core`.
 - **Amazon-FMR/Ergo** — base model architecture and `templates/ergo.jinja` chat template.
 - **[tensorfold-recipe-extras](https://github.com/MiaAI-Lab/tensorfold-recipe-extras)** & **[GLM-5.3-Flash-DGX-Sparks-1104](https://github.com/MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104)** — recipe structure and prefill/EOS helpers.

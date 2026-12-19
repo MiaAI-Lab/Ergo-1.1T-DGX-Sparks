@@ -1,0 +1,1266 @@
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -340,6 +340,11 @@
+     try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, rendered.ids, input.tools, &request);
+     server_mod.nameStructure(input.format, &request);
+     errdefer srv.release(false, request);
++    if (request.structure != null and reply_text.isErgo(srv.markers)) {
++        if (stops_opt.ignore_eos or stops_opt.strings.len != 0)
++            return cx.refuse("Ergo structured replies require the grammar's own end token, without stop strings or ignore_eos");
++        request.drafts = false;
++    }
+     if (reasoning) {
+         const budget_field = f.get("thinking_budget");
+         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
+@@ -367,7 +372,7 @@
+         break :blk received + @as(i96, @intFromFloat(s * std.time.ns_per_s));
+     } else null;
+     if (input.trace) |trace| trace.prepared(&request, thinking, effort);
+-    return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .reasoning = reasoning, .effort = effort, .sampled = sampling != null, .drafts = drafts, .token_ids = fields_mod.flag(f, "return_token_ids") orelse false, .stops = stops_opt, .preparing = preparing, .frames = rendered.frames, .deadline_ns = deadline };
++    return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .reasoning = reasoning, .effort = effort, .sampled = sampling != null, .drafts = request.drafts, .token_ids = fields_mod.flag(f, "return_token_ids") orelse false, .stops = stops_opt, .preparing = preparing, .frames = rendered.frames, .deadline_ns = deadline };
+ }
+
+ /// Submit a prepared request and collect its reply; ``sink`` hears the stream (null: not streamed).
+@@ -417,6 +422,10 @@
+     srv.release(preparing, null); // a background request waits only while a foreground one prepares
+     preparing = false;
+     var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts };
++    if (request.structure != null and reply_text.isErgo(srv.markers)) {
++        gen.ergo_constrained = true;
++        gen.ergo_response = @import("ergo_result.zig").strictResponse(input.fields);
++    }
+     gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
+     defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds, if (box.stats.prefill_seconds != null) box.stats.queued_seconds else null);
+     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -57,6 +57,8 @@
+     max_tokens: u32,
+     single: bool, // parallel_tool_calls: false: a cut call is no call, so its prose ends as the whole reply's does
+     required: bool = false, // tool_choice "required" or a named function: the reply must call a tool
++    ergo_constrained: bool = false,
++    ergo_response: ?Value = null,
+     call_end: bool = false, // Inkling 2's required call grammar: its end of message after a complete call ends the turn
+     token_ids: bool, // "return_token_ids": the response's tensorfold block carries the reply's token ids
+     return_progress: bool = false, // the engine sends prompt progress and the sink shows it
+@@ -163,6 +165,8 @@
+         const arrived = nowNs(g.srv.io);
+         if (g.first_ns == null) g.first_ns = arrived;
+         g.last_ns = arrived;
++        // Hold all deltas, including the raw-token sink, until EOS and validation.
++        if (g.ergo_constrained) return;
+         const sink = g.sink orelse return;
+         if (sink.tokens) |tokens| {
+             tokens(sink.ctx, g.collected.items.len - landed, chunk[0..landed]) catch {
+@@ -318,7 +322,7 @@
+                     g.srv.engine.cancel(g.id); // the engine ends the stream: its tokens and usage stay whole
+                 }
+             };
+-            if (chunk == null and @hasDecl(Gone, "beat")) {
++            if ((chunk == null or g.ergo_constrained) and @hasDecl(Gone, "beat")) {
+                 // queueing and a long prefill send nothing: a client that times out a silent stream would leave
+                 const now = nowNs(g.srv.io);
+                 const since = g.wrote_ns orelse now;
+@@ -357,6 +361,9 @@
+         const finished_ns = nowNs(g.srv.io);
+         const content_tokens = if (g.grammar.keepsTrailing(g.ignore_eos)) g.collected.items else reply_text.stripTrailing(g.collected.items, g.ends);
+         const raw = try g.srv.text.decode(a, content_tokens);
++        if (g.ergo_constrained and (g.grammar != .on or g.cancel_sent or m.reason == .cancelled or m.reason == .failed or
++            (g.asked != null and g.asked.?.load(.acquire)) or !g.endedOnEos(reason, raw, stopped)))
++            return cx.fail(.server, "Ergo constrained reply did not reach its grammar end token ({s})", .{reason});
+         const inkling = @import("chat_inkling2.zig").enabled(g.srv);
+         const native: ?@import("native_reply.zig").Result = if (g.srv.text.vtable.format == .kimi) try @import("chat_kimi.zig").read(g, content_tokens, true) else if (inkling) try @import("chat_inkling2.zig").read(g, content_tokens, true) else null;
+         const raw_visible = g.stops.visible(raw, false);
+@@ -380,12 +387,14 @@
+             const r = reply_text.pyStrip(split.reasoning);
+             reasoning = if (r.len > 0) r else null;
+             content = split.answer;
+-        } else if (g.srv.info.capability(.reasoning)) {
++        } else if (!g.ergo_constrained and g.srv.info.capability(.reasoning)) {
+             const h = reply_text.parseHarmony(text);
+             content = h.content;
+             reasoning = h.reasoning;
+         }
+         if (native == null) content = try tool_lfm2.dsml(a, content, g.legacyTools(), true);
++        if (g.ergo_constrained and !try @import("ergo_result.zig").valid(a, content, g.tools, g.required, g.single, g.ergo_response))
++            return cx.fail(.server, "Ergo constrained output failed final validation", .{});
+         // Recovery only when reasoning was asked: no tools, no grammar; the unclosed-think EOS text becomes content.
+         const recovered = g.recover and g.thinking and reasons and reasoning != null and
+             reply_text.pyStrip(content).len == 0 and
+@@ -399,6 +408,9 @@
+             content = reasoning.?;
+         }
+         if (g.sink) |sink| {
++            if (g.ergo_constrained) {
++                if (sink.tokens) |tokens| tokens(sink.ctx, 0, g.collected.items) catch return error.Cancelled;
++            }
+             const thought = g.streamed_reasoning.text.items;
+             if (reasoning) |r| if (std.mem.startsWith(u8, r, thought) and r.len > thought.len)
+                 try g.emit(sink, try deltaOf(a, "reasoning_content", r[thought.len..]));
+--- /dev/null
++++ b/zig/src/server/ergo_constraints.zig
+@@ -0,0 +1,78 @@
++//! Admission checks that must run before producing a native Ergo grammar.
++const std = @import("std");
++const Value = @import("json").Value;
++const errors = @import("errors.zig");
++const schema = @import("ergo_schema.zig");
++const Cx = errors.Cx;
++
++/// A named request must also take tool_specs.active's exact filtering branch.
++/// A malformed, flat or mode-only choice must never turn into an unconstrained call.
++pub fn checkChoice(cx: *Cx, body: Value) errors.Refused!void {
++    if (body.field("parallel_tool_calls")) |p| if (p != .bool)
++        return cx.refuse("parallel_tool_calls must be a boolean");
++    const c = body.field("tool_choice") orelse return;
++    if (c == .string) {
++        for ([_][]const u8{ "auto", "none", "required" }) |name|
++            if (std.mem.eql(u8, c.string, name)) return;
++    } else if (c.typeIs("function")) {
++        if (c.get("function")) |f| if (f.strField("name")) |name| if (validName(name)) return;
++    }
++    return cx.refuse("tool_choice must be auto, none, required, or a function object with function.name");
++}
++
++fn validName(name: []const u8) bool {
++    if (name.len == 0 or name.len > 64) return false;
++    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
++    return true;
++}
++
++fn strict(cx: *Cx, v: Value) errors.Refused!bool {
++    const flag = v.get("strict") orelse return false;
++    if (flag != .bool) return cx.refuse("strict must be a boolean");
++    return flag.bool;
++}
++
++fn checkSchema(cx: *Cx, v: Value) errors.Refused!void {
++    schema.validate(v) catch return cx.refuse("unsupported strict schema: use closed objects with all properties required, arrays, primitive or nullable primitive types, and string or integer enums");
++}
++
++/// Catch a mistyped strict flag even when no valid flag would have enabled the auto grammar.
++pub fn checkFlags(cx: *Cx, tools: []const Value) errors.Refused!void {
++    for (tools) |tool| {
++        if (tool.has("function") and tool.has("strict")) return cx.refuse("tools[].strict must be inside function");
++        _ = try strict(cx, tool.get("function") orelse tool);
++    }
++}
++
++pub fn checkTools(cx: *Cx, tools: []const Value) errors.Refused!void {
++    var names: std.StringHashMapUnmanaged(void) = .empty;
++    defer names.deinit(cx.a);
++    for (tools) |tool| {
++        if (tool.has("type") and !tool.typeIs("function")) return cx.refuse("Ergo supports only function tools");
++        if (tool.has("parameters") or tool.has("input_schema")) return cx.refuse("Ergo constrained tools (including strict) require function.parameters");
++        const f = tool.get("function") orelse return cx.refuse("Ergo requires a nested function definition");
++        if (f.has("input_schema")) return cx.refuse("Ergo requires function.parameters for tool schemas");
++        const name = f.strField("name") orelse return cx.refuse("function.name must be a string");
++        if (!validName(name)) return cx.refuse("function.name must have 1 to 64 letters, numbers, underscores or hyphens");
++        if ((try names.getOrPut(cx.a, name)).found_existing) return cx.refuse("duplicate function.name in constrained tools");
++        // No parameters means the empty argument object. A present malformed schema
++        // must not fall through to tool_grammar.parameters' no-arguments default.
++        const params = f.get("parameters") orelse continue;
++        if (!params.typeIs("object")) return cx.refuse("tool parameters must be an object schema");
++        if (try strict(cx, f)) try checkSchema(cx, params);
++    }
++}
++
++pub fn checkResponse(cx: *Cx, fields: Value) errors.Refused!void {
++    var given: usize = 0;
++    for (@import("grammar.zig").fields) |field| {
++        if (fields.field(field) != null) given += 1;
++    }
++    if (given > 1) return cx.refuse("Ergo requires a single output grammar");
++    const rf = fields.field("response_format") orelse return;
++    if (rf.has("strict")) return cx.refuse("response_format.strict must be inside json_schema");
++    const js = rf.get("json_schema") orelse return; // grammar.spec handles missing schema
++    if (!try strict(cx, js)) return;
++    if (!rf.typeIs("json_schema")) return cx.refuse("strict json_schema requires response_format.type=json_schema");
++    try checkSchema(cx, js.get("schema") orelse .null);
++}
+--- /dev/null
++++ b/zig/src/server/ergo_result.zig
+@@ -0,0 +1,57 @@
++//! Never expose a partial constrained completion, including through the SSE sink.
++const std = @import("std");
++const json = @import("json");
++const parse = @import("tool_parse.zig");
++const schema = @import("ergo_schema.zig");
++const Value = json.Value;
++const Allocator = std.mem.Allocator;
++
++pub fn strictResponse(fields: Value) ?Value {
++    const rf = fields.get("response_format") orelse return null;
++    if (!rf.typeIs("json_schema")) return null;
++    const js = rf.get("json_schema") orelse return null;
++    const flag = js.get("strict") orelse return null;
++    return if (flag == .bool and flag.bool) js.get("schema") else null;
++}
++
++fn validCall(tools: []const Value, name: []const u8, args: Value) bool {
++    for (tools) |tool| {
++        const f = tool.get("function") orelse tool;
++        if (!std.mem.eql(u8, f.strField("name") orelse continue, name)) continue;
++        const strict = f.get("strict") orelse return true;
++        if (strict != .bool) return false;
++        if (!strict.bool) return true;
++        const spec = f.get("parameters") orelse f.get("input_schema") orelse return args == .object and args.object.count() == 0;
++        schema.validate(spec) catch return false;
++        return schema.matches(spec, args);
++    }
++    return false;
++}
++
++fn residueAllowed(residue: []const u8, required: bool) bool {
++    if (required and std.mem.trim(u8, residue, " \t\r\n").len != 0) return false;
++    for ([_][]const u8{ "<ctrl3>", "<ctrl4>" }) |tag| if (std.mem.indexOf(u8, residue, tag) != null) return false;
++    return true;
++}
++
++/// Use the same scanner as openai_calls.attach, and check raw payloads before
++/// reserialization can hide duplicate keys. Named choices already narrowed tools.
++pub fn valid(a: Allocator, text: []const u8, tools: []const Value, required: bool, single: bool, response: ?Value) Allocator.Error!bool {
++    if (response) |spec| return !required and tools.len == 0 and try schema.accepts(a, spec, text);
++    if (tools.len == 0) return !required;
++    const scan = try parse.ergoCalls(a, text, tools);
++    if (scan.unoffered != 0 or scan.malformed != 0 or (required and scan.accepted.len == 0) or
++        (single and scan.accepted.len > 1)) return false;
++    var cursor: usize = 0;
++    for (scan.accepted) |item| {
++        if (!residueAllowed(text[cursor..item.env.start], required)) return false;
++        cursor = item.env.end;
++        const raw = std.json.parseFromSliceLeaky(std.json.Value, a, item.env.payload, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
++            error.OutOfMemory => return error.OutOfMemory,
++            else => return false,
++        };
++        if (raw != .object or raw.object.count() != 2) return false;
++        if (!validCall(tools, item.call.name, item.call.arguments)) return false;
++    }
++    return residueAllowed(text[cursor..], required);
++}
+--- /dev/null
++++ b/zig/src/server/ergo_route_test.zig
+@@ -0,0 +1,119 @@
++//! OpenAI request parsing, real compilation, generation and JSON/SSE emission.
++//! An intentionally untrusted engine injects broken completions to test the last boundary.
++const std = @import("std");
++const t = std.testing;
++const json = @import("json");
++const api = @import("engine_api");
++const Server = @import("server.zig").Server;
++const Conn = @import("http_conn.zig").Conn;
++const Got = @import("logprobs_test.zig").Got;
++const Text = @import("tool_required_test.zig").Text;
++const Lib = @import("grammar_real_fixture.zig").Lib;
++const call = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"x\":7}}<ctrl4>";
++const schema =
++    \\{"type":"object","properties":{"x":{"type":"integer","enum":[7]}},"required":["x"],"additionalProperties":false}
++;
++const tool = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"strict\":true,\"parameters\":" ++ schema ++ "}}]";
++const required = tool ++ ",\"tool_choice\":\"required\"";
++const named = tool ++ ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"lookup\"}}";
++const structured = "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\",\"strict\":true,\"schema\":" ++ schema ++ "}}";
++const Stub = struct {
++    reply: []const u32 = &.{},
++    cut: bool = false,
++    cancelled: bool = false,
++    constrained: bool = false,
++    fn engine(s: *Stub) api.Engine {
++        return .{ .ctx = s, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
++    }
++    fn info(_: *anyopaque) api.Info {
++        return .{ .name = "lanes", .context_window = 4096, .structures = true };
++    }
++    fn submit(ctx: *anyopaque, id: api.Id, r: *const api.Request, sink: api.Sink) api.SubmitError!void {
++        const s: *Stub = @ptrCast(@alignCast(ctx));
++        s.constrained = r.structure != null and r.structure.?.compiled != null and !r.drafts;
++        sink.event(sink.ctx, id, &.{ .prefilled = 0 });
++        sink.event(sink.ctx, id, &.{ .tokens = s.reply[0..1] });
++        sink.event(sink.ctx, id, &.{ .tokens = s.reply[1..] });
++        if (!s.cut) sink.event(sink.ctx, id, &.{ .tokens = &.{96} });
++        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = if (s.cancelled) .cancelled else if (s.cut) .length else .stop } });
++    }
++    fn cancel(_: *anyopaque, _: api.Id) void {}
++    fn status(_: *anyopaque, out: *api.Status, _: []u32) void {
++        out.* = .{};
++    }
++    fn memory(_: *anyopaque, _: bool) ?api.Memory {
++        return null;
++    }
++};
++const Case = struct {
++    fields: []const u8,
++    output: []const u8,
++    expect: []const u8 = "",
++    cut: bool = false,
++    cancelled: bool = false,
++    invalid: bool = false,
++};
++test "real Ergo route: no partial, fabricated or unoffered call in JSON or SSE" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var stub: Stub = .{};
++    var text: Text = .{ .form = .unknown };
++    const lib = try Lib.openModel(262144, &.{1});
++    defer lib.close();
++    var compiler = api.grammar.Compiler{ .f = lib.f, .h = lib.h, .words = 8192 };
++    const srv = try Server.init(t.allocator, t.io, stub.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = true }, null);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    srv.grammars = &compiler;
++    defer srv.grammars = null;
++    for ([_]Case{
++        .{ .fields = required, .output = call, .expect = "tool_calls" },
++        .{ .fields = named, .output = call, .expect = "tool_calls" },
++        .{ .fields = tool, .output = "free prose", .expect = "free prose" },
++        .{ .fields = structured, .output = "{\"x\":7}", .expect = "\\\"x\\\":7" },
++        .{ .fields = required, .output = "invalid secret" },
++        .{ .fields = named, .output = "<ctrl3>{\"name\":\"other\",\"arguments\":{\"x\":7}}<ctrl4>" },
++        .{ .fields = tool, .output = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"x\":9}}<ctrl4>" },
++        .{ .fields = required, .output = call, .cut = true },
++        .{ .fields = required, .output = call, .cancelled = true },
++        .{ .fields = structured ++ ",\"guided_regex\":\"never\"", .output = "!", .invalid = true },
++        .{ .fields = named, .output = call ++ call },
++        .{ .fields = required, .output = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"x\":5,\"x\":7}}<ctrl4>" },
++        .{ .fields = tool, .output = "<ctrl3>{\"name\":\"lookup\"" },
++        .{ .fields = structured, .output = "{\"x\":9}" },
++        .{ .fields = structured, .output = "{\"x\":", .cut = true },
++        .{ .fields = structured ++ ",\"stop\":\"7\"", .output = "!", .invalid = true },
++        .{ .fields = required ++ ",\"ignore_eos\":true", .output = "!", .invalid = true },
++    }) |c| for ([_]bool{ false, true }) |stream| {
++        const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"stream\":{},\"parallel_tool_calls\":false,\"max_tokens\":256,\"messages\":[{{\"role\":\"user\",\"content\":\"x\"}}],{s}}}", .{ stream, c.fields });
++        stub = .{ .reply = try Text.encode(undefined, a, c.output, false), .cut = c.cut, .cancelled = c.cancelled };
++        var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
++        var got: Got = .{};
++        defer got.deinit();
++        @import("openai.zig").run(srv, a, got.out(), .{ .conn = &conn }, true, (try json.parse(a, body)).ok);
++        const wire = if (got.events.items.len > 0) try std.mem.join(a, "\n", got.events.items) else got.body;
++        errdefer std.debug.print("fixture response status={d} stream={} bytes={s}\n", .{ got.status, stream, wire });
++        if (c.invalid) {
++            try t.expect(got.status == 400 and !stub.constrained);
++            continue;
++        }
++        try t.expect(stub.constrained);
++        if (stream) {
++            try t.expect(got.events.items.len >= 2);
++            const start = (try json.parse(a, got.events.items[0])).ok;
++            try t.expect(start.strField("id").?.len != 0);
++            const role = start.get("choices").?.array[0].get("delta").?.strField("role").?;
++            try t.expectEqualStrings("assistant", role);
++            try t.expectEqual(@as(usize, 1), std.mem.count(u8, wire, "\"role\""));
++        }
++        try t.expect(std.mem.indexOf(u8, wire, "<ctrl") == null);
++        if (c.expect.len > 0) {
++            try t.expect(std.mem.indexOf(u8, wire, c.expect) != null and std.mem.indexOf(u8, wire, "\"error\"") == null);
++            if (std.mem.eql(u8, c.output, call)) try t.expect(std.mem.indexOf(u8, wire, "lookup") != null and std.mem.indexOf(u8, wire, "\\\"x\\\":7") != null);
++        } else {
++            try t.expect(got.status >= 400 or std.mem.indexOf(u8, wire, "\"error\"") != null);
++            for ([_][]const u8{ "invalid secret", "\"tool_calls\"", "\\\"x\\\":" }) |leak| try t.expect(std.mem.indexOf(u8, wire, leak) == null);
++        }
++    };
++}
+--- /dev/null
++++ b/zig/src/server/ergo_schema.zig
+@@ -0,0 +1,174 @@
++//! An explicit, closed subset for strict=true. Never let a compiler silently ignore a constraint.
++const std = @import("std");
++const json = @import("json");
++const Value = json.Value;
++const eq = std.mem.eql;
++const Error = error{UnsupportedSchema};
++
++pub fn validate(schema: Value) Error!void {
++    if (!schema.typeIs("object")) return error.UnsupportedSchema;
++    try node(schema, 0);
++}
++
++fn oneOf(s: []const u8, choices: []const []const u8) bool {
++    for (choices) |c| if (eq(u8, s, c)) return true;
++    return false;
++}
++
++fn scalar(t: []const u8, v: Value) bool {
++    if (eq(u8, t, "string")) return v == .string and std.unicode.utf8ValidateSlice(v.string);
++    if (eq(u8, t, "integer")) return v == .int;
++    if (eq(u8, t, "number")) return v == .int or (v == .float and std.math.isFinite(v.float));
++    if (eq(u8, t, "boolean")) return v == .bool;
++    return false;
++}
++
++fn kind(schema: Value) Error![]const u8 {
++    const t = schema.get("type") orelse return error.UnsupportedSchema;
++    if (t == .string) return t.string;
++    if (t != .array or t.array.len != 2) return error.UnsupportedSchema;
++    const u = t.array[0].str() orelse return error.UnsupportedSchema;
++    const v = t.array[1].str() orelse return error.UnsupportedSchema;
++    const base = if (eq(u8, v, "null")) u else if (eq(u8, u, "null")) v else return error.UnsupportedSchema;
++    if (!oneOf(base, &.{ "integer", "string", "boolean", "number" })) return error.UnsupportedSchema;
++    return base;
++}
++
++fn literal(v: Value) []const u8 {
++    return if (v == .string) v.string else v.int;
++}
++
++fn enumeration(schema: Value, t: []const u8, options: Value) Error!void {
++    if (!oneOf(t, &.{ "integer", "string" }) or schema.get("type").? != .string) return error.UnsupportedSchema;
++    const values = options.items() orelse return error.UnsupportedSchema;
++    if (values.len == 0 or values.len > 256) return error.UnsupportedSchema;
++    for (values, 0..) |v, i| {
++        if (!scalar(t, v)) return error.UnsupportedSchema;
++        for (values[0..i]) |prev| if (eq(u8, literal(prev), literal(v))) return error.UnsupportedSchema;
++    }
++}
++
++fn objectNode(schema: Value, depth: usize) Error!void {
++    const props = schema.get("properties") orelse return error.UnsupportedSchema;
++    const required = schema.get("required") orelse return error.UnsupportedSchema;
++    const extra = schema.get("additionalProperties") orelse return error.UnsupportedSchema;
++    if (extra != .bool or extra.bool or props != .object or required != .array or
++        required.array.len != props.object.count() or required.array.len > 256) return error.UnsupportedSchema;
++    for (required.array, 0..) |name, i| {
++        if (name != .string or !std.unicode.utf8ValidateSlice(name.string)) return error.UnsupportedSchema;
++        for (required.array[0..i]) |prev| if (eq(u8, prev.string, name.string)) return error.UnsupportedSchema;
++        try node(props.get(name.string) orelse return error.UnsupportedSchema, depth + 1);
++    }
++}
++
++fn node(schema: Value, depth: usize) Error!void {
++    if (depth > 16 or schema != .object) return error.UnsupportedSchema;
++    const t = try kind(schema);
++    const obj = eq(u8, t, "object");
++    const array = eq(u8, t, "array");
++    for (schema.object.keys()) |k| {
++        if (eq(u8, k, "type")) continue;
++        if (oneOf(k, &.{ "title", "description" }) and schema.get(k).? == .string) continue;
++        if (obj and oneOf(k, &.{ "properties", "required", "additionalProperties" })) continue;
++        if (array and eq(u8, k, "items")) continue;
++        if (!obj and !array and eq(u8, k, "enum")) continue;
++        return error.UnsupportedSchema;
++    }
++    if (obj) return objectNode(schema, depth);
++    if (array) return node(schema.get("items") orelse return error.UnsupportedSchema, depth + 1);
++    if (!oneOf(t, &.{ "integer", "string", "boolean", "number" })) return error.UnsupportedSchema;
++    if (schema.get("enum")) |options| try enumeration(schema, t, options);
++}
++
++pub fn matches(schema: Value, value: Value) bool {
++    const t = kind(schema) catch return false;
++    if (value == .null) return schema.get("type").? == .array;
++    if (eq(u8, t, "object")) {
++        const props = schema.get("properties") orelse return false;
++        if (value != .object or props != .object or value.object.count() != props.object.count()) return false;
++        for (props.object.keys(), props.object.values()) |key, sub| {
++            if (!matches(sub, value.get(key) orelse return false)) return false;
++        }
++        return true;
++    }
++    if (eq(u8, t, "array")) {
++        const items = schema.get("items") orelse return false;
++        for (value.items() orelse return false) |v| if (!matches(items, v)) return false;
++        return true;
++    }
++    if (!scalar(t, value)) return false;
++    if (schema.get("enum")) |options| {
++        for (options.array) |v| if (eq(u8, literal(v), literal(value))) return true;
++        return false;
++    }
++    return true;
++}
++
++/// The request arena owns both parsers. The stricter reader rejects duplicate keys
++/// and non-JSON constants. TensorFold's exact decimal integer parser preserves enums.
++pub fn accepts(a: std.mem.Allocator, schema: Value, text: []const u8) std.mem.Allocator.Error!bool {
++    validate(schema) catch return false;
++    _ = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
++        error.OutOfMemory => return error.OutOfMemory,
++        else => return false,
++    };
++    return switch (try json.parse(a, text)) {
++        .ok => |v| matches(schema, v),
++        .err => false,
++    };
++}
++
++const spec =
++    \\{"type":"object","properties":{"k":{"type":"integer","enum":[7]},"s":{"type":"string","enum":["x","y"]},"items":{"type":"array","items":{"type":["boolean","null"]}}},"required":["items","s","k"],"additionalProperties":false}
++;
++
++test "Ergo strict rejects ignored keywords and open schemas before compilation" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    try validate((try json.parse(a, spec)).ok);
++    for ([_][]const u8{
++        "{}",
++        \\{"type":"object","additionalProperties":true,"properties":{},"required":[]}
++        ,
++        \\{"type":"object","additionalProperties":false,"properties":{"x":{"type":"string","pattern":"foo"}},"required":["x"]}
++        ,
++        \\{"type":"object","additionalProperties":false,"properties":{"x":{"type":"integer"}},"required":[]}
++        ,
++        \\{"type":"object","additionalProperties":false,"properties":{"x":{"type":"integer","enum":["1"]}},"required":["x"]}
++        ,
++        \\{"type":"object","additionalProperties":false,"properties":{"x":{"type":"array"}},"required":["x"]}
++        ,
++        \\{"type":"object","additionalProperties":false,"properties":{"x":{"type":"number"},"y":{"type":"string"}},"required":["x","x"]}
++        ,
++        \\{"type":"object","additionalProperties":false,"properties":{"x":{"type":"string","enum":[]}},"required":["x"]}
++        ,
++        \\{"type":"object","additionalProperties":false,"properties":{"x":{"type":"integer","enum":[7,7]}},"required":["x"]}
++        ,
++    }) |bad| try std.testing.expectError(error.UnsupportedSchema, validate((try json.parse(a, bad)).ok));
++}
++
++test "Ergo strict checks actual values at the response boundary" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const schema = (try json.parse(a, spec)).ok;
++    try std.testing.expect(try accepts(a, schema,
++        \\{"k":7,"s":"x","items":[true,null,false]}
++    ));
++    for ([_][]const u8{
++        "{",
++        \\{"k":6,"s":"x","items":[]}
++        ,
++        \\{"k":7,"s":"other","items":[]}
++        ,
++        \\{"k":7,"s":"x","items":[1]}
++        ,
++        \\{"k":7,"s":"x","items":[],"extra":3}
++        ,
++        \\{"k":7,"s":"x"}
++        ,
++        \\{"k":7,"k":7,"s":"x","items":[]}
++        ,
++    }) |bad| try std.testing.expect(!try accepts(a, schema, bad));
++}
+--- /dev/null
++++ b/zig/src/server/grammar_ergo_test.zig
+@@ -0,0 +1,176 @@
++//! CPU-only native Ergo masks with the checkpoint tokenizer and the production XGrammar library.
++//! zig build test-grammar-ergo -Dxgrammar=DIR -Dgrammar-real-tokenizer=/absolute/path/to/tokenizer.json
++const std = @import("std");
++const t = std.testing;
++const tokenizer = @import("tokenizer");
++const grammar = @import("lanes").grammar;
++const json = @import("json");
++const lib = @import("grammar_real_fixture.zig").Lib;
++const tools = @import("tool_grammar.zig");
++const offered = @import("tool_grammar_auto_test.zig").offered;
++const options = @import("grammar_real_budget");
++
++const vocab = 262144;
++const stops = [_]i32{1}; // Checkpoint EOS. <ctrl100> is a turn marker, not a configured extra stop.
++
++fn allows(m: grammar.Matcher, id: u32) !bool {
++    var words: [vocab / 32]u32 = undefined;
++    if (m.f.fill(m.h, @ptrCast(&words), words.len) != 0) return error.GrammarFill;
++    return words[id / 32] & (@as(u32, 1) << @intCast(id % 32)) != 0;
++}
++
++/// Check every next-token mask, including the first token and the final EOS.
++fn admits(tok: *const tokenizer.Tokenizer, g: grammar.Compiled, reply: []const u8) !bool {
++    const ids = try tok.encode(t.allocator, reply);
++    defer t.allocator.free(ids);
++    const m = try g.matcher();
++    defer m.free();
++    for (ids) |id| {
++        if (!try allows(m, id)) return false;
++        if (m.f.accept(m.h, @intCast(id)) != 1) return error.MaskMismatch;
++    }
++    return try allows(m, 1);
++}
++
++test "real Ergo grammar: name, strict arguments, first mask, stops and single versus parallel" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tok = try tokenizer.loadTokenizer(t.io, std.heap.page_allocator, options.tokenizer);
++    defer tok.deinit();
++    try t.expectEqual(@as(?u32, 10), tok.specialTokenId("<ctrl3>"));
++    try t.expectEqual(@as(?u32, 11), tok.specialTokenId("<ctrl4>"));
++    try t.expectEqual(@as(?u32, 248), tok.specialTokenId("<ctrl100>"));
++    const l = try lib.openModel(vocab, &stops);
++    defer l.close();
++    const specs = (try json.parse(a, offered)).ok.array;
++    const valid = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"上海\",\"n\":4}}<ctrl4>";
++    const clock = "<ctrl3>{\"name\":\"now\",\"arguments\":{\"tz\":\"UTC\"}}<ctrl4>";
++    for ([_]enum { required, named, auto }{ .required, .named, .auto }) |mode| {
++        const text = switch (mode) {
++            .required => try tools.build(a, .ergo, specs, true),
++            .named => try tools.build(a, .ergo, specs[0..1], false),
++            .auto => try tools.optional(a, .ergo, specs, false, false),
++        };
++        const g = try l.compile(.structural_tag, text);
++        defer g.free();
++        const m = try g.matcher();
++        defer m.free();
++        try t.expect(try allows(m, 10));
++        for (stops) |stop| try t.expectEqual(mode == .auto, try allows(m, @intCast(stop)));
++        try t.expect(try admits(&tok, g, valid));
++        try t.expectEqual(mode == .auto, try admits(&tok, g, "answer"));
++        try t.expectEqual(mode == .auto, try admits(&tok, g, "answer" ++ valid));
++        try t.expectEqual(mode != .named, try admits(&tok, g, clock));
++        try t.expectEqual(mode == .required, try admits(&tok, g, valid ++ clock));
++        for ([_][]const u8{
++            "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"x\"}}<ctrl4>",
++            "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"x\",\"n\":\"bad\"}}<ctrl4>",
++            "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"x\",\"n\":7,\"more\":1}}<ctrl4>",
++            "<ctrl3>{\"name\":\"other\",\"arguments\":{}}<ctrl4>",
++            valid[0 .. valid.len - "<ctrl4>".len],
++        }) |bad| try t.expect(!try admits(&tok, g, bad));
++    }
++    const schema =
++        \\{"type":"object","properties":{"n":{"type":"integer","enum":[7]}},"required":["n"],"additionalProperties":false}
++    ;
++    const g = try l.compile(.json_schema, schema);
++    defer g.free();
++    try t.expect(try admits(&tok, g, "{\"n\":7}"));
++    try t.expect(!try admits(&tok, g, "{\"n\":8}"));
++    try t.expect(!try admits(&tok, g, "{}"));
++}
++
++test "real Ergo grammar: a strict no-parameter tool permits only an empty argument object" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tok = try tokenizer.loadTokenizer(t.io, std.heap.page_allocator, options.tokenizer);
++    defer tok.deinit();
++    const l = try lib.openModel(vocab, &stops);
++    defer l.close();
++    const specs = (try json.parse(a,
++        \\[{"type":"function","function":{"name":"status","strict":true}}]
++    )).ok.array;
++    const text = try tools.build(a, .ergo, specs, false);
++    const g = try l.compile(.structural_tag, text);
++    defer g.free();
++    try t.expect(try admits(&tok, g, "<ctrl3>{\"name\":\"status\",\"arguments\":{}}<ctrl4>"));
++    try t.expect(!try admits(&tok, g, "<ctrl3>{\"name\":\"status\",\"arguments\":{\"unexpected\":7}}<ctrl4>"));
++    try t.expect(std.mem.indexOf(u8, text, "\"additionalProperties\":false") != null);
++}
++
++test "real Ergo grammar: nested strict tool argument enum and nullable array" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tok = try tokenizer.loadTokenizer(t.io, std.heap.page_allocator, options.tokenizer);
++    defer tok.deinit();
++    const l = try lib.openModel(vocab, &stops);
++    defer l.close();
++    const specs = (try json.parse(a,
++        \\[{"type":"function","function":{"name":"check","strict":true,"parameters":{"type":"object","properties":{"k":{"type":"string","enum":["red","blue"]},"items":{"type":"array","items":{"type":["boolean","null"]}}},"required":["items","k"],"additionalProperties":false}}}]
++    )).ok.array;
++    try @import("ergo_schema.zig").validate(specs[0].get("function").?.get("parameters").?);
++    const g = try l.compile(.structural_tag, try tools.build(a, .ergo, specs, false));
++    defer g.free();
++    const start = "<ctrl3>{\"name\":\"check\",\"arguments\":";
++    const end = "}<ctrl4>";
++    try t.expect(try admits(&tok, g, start ++ "{\"k\":\"red\",\"items\":[true,null,false]}" ++ end));
++    try t.expect(!try admits(&tok, g, start ++ "{\"k\":\"wrong\",\"items\":[true]}" ++ end));
++    try t.expect(!try admits(&tok, g, start ++ "{\"k\":\"red\",\"items\":[1]}" ++ end));
++}
++
++// Exercise the same constraint.next, one-row window, BF16 head and follow
++// functions as the TP target. Only the forward values are synthetic.
++test "real Ergo grammar: forbidden argmax loses on every masked draw including the first and EOS" {
++    const head = @import("ergo_masked_head");
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tok = try tokenizer.loadTokenizer(t.io, std.heap.page_allocator, options.tokenizer);
++    defer tok.deinit();
++    const l = try lib.openModel(vocab, &stops);
++    defer l.close();
++    const previous = grammar.swapLibrary(l.f);
++    defer _ = grammar.swapLibrary(previous);
++    const specs = (try json.parse(a, offered)).ok.array;
++    const compiled = try l.compile(.structural_tag, try tools.build(a, .ergo, specs[0..1], false));
++    defer compiled.free();
++    const ids = try tok.encode(a, "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"上海\",\"n\":4}}<ctrl4>");
++    const close = tok.specialTokenId("<ctrl2>") orelse return error.MissingMarker;
++    var rows: head.Rows = .{};
++    defer rows.deinit(t.allocator);
++    for ([_]?u32{ null, close }, 0..) |after, slot| {
++        const matcher = try compiled.matcher();
++        defer matcher.free();
++        var c = grammar.Constraint.init(matcher.rules(), vocab / 32, after);
++        var pending: u32 = close;
++        if (after != null) {
++            try t.expect(try c.next(a) == null);
++            try t.expect(try c.follow(close));
++        }
++        for (0..ids.len + 1) |i| {
++            const expected: u32 = if (i == ids.len) 1 else ids[i];
++            const mask = if (i == 0 and after == null)
++                (try c.next(a)).?
++            else
++                (try c.window(a, &.{pending}, &.{-1}, false, 1)).masks;
++            try t.expectEqual(vocab / 32, mask.len);
++            try t.expect(grammar.allows(mask, expected));
++            var wrong: usize = 0;
++            while (wrong < vocab and grammar.allows(mask, wrong)) wrong += 1;
++            try t.expect(wrong < vocab);
++            const entry = try rows.begin(t.allocator, 2, @intCast(slot), vocab);
++            @memset(entry.logits, 0);
++            entry.logits[wrong] = 0x4280;
++            entry.logits[expected] = 0x4200;
++            entry.ready = 123 + i;
++            const token = try rows.take(t.allocator, @intCast(slot), 123 + i, mask, if (slot == 0) null else .{ .seed = 42, .temperature = 0.7, .top_k = 1 });
++            try t.expectEqual(expected, token);
++            try t.expect(try c.follow(token));
++            pending = token;
++        }
++        try t.expect(c.finished());
++    }
++}
+--- a/zig/src/server/grammar_real_fixture.zig
++++ b/zig/src/server/grammar_real_fixture.zig
+@@ -11,6 +11,9 @@
+     h: *anyopaque,
+     limit: ?Limit,
+     pub fn open() !Lib {
++        return openModel(248320, &.{248046});
++    }
++    pub fn openModel(vocab: c_int, stops: []const i32) !Lib {
+         // The production loader retains the runtime through process exit; detached workers use its code.
+         var dl = try sys.DynLib.open(options.library);
+         var f: grammar.Library = undefined;
+@@ -21,8 +24,7 @@
+         const tokenizer = try std.Io.Dir.cwd().readFileAlloc(t.io, options.tokenizer, t.allocator, .limited(256 << 20));
+         defer t.allocator.free(tokenizer);
+         var err: [512]u8 = @splat(0);
+-        const stops = [_]i32{248046};
+-        const h = f.open(tokenizer.ptr, tokenizer.len, 248320, &stops, 1, &err, err.len) orelse {
++        const h = f.open(tokenizer.ptr, tokenizer.len, vocab, stops.ptr, @intCast(stops.len), &err, err.len) orelse {
+             std.debug.print("real tokenizer open: {s}\n", .{std.mem.sliceTo(&err, 0)});
+             return error.GrammarSetup;
+         };
+--- a/zig/src/server/http_body.zig
++++ b/zig/src/server/http_body.zig
+@@ -156,11 +156,20 @@
+
+ /// readJson with its own limit (a route whose requests carry audio).
+ pub fn readJsonMax(conn: *Conn, cx: *errors.Cx, max: usize) errors.Refused!json.Value {
++    return readJsonPolicy(conn, cx, max, false);
++}
++
++pub fn readJsonPolicy(conn: *Conn, cx: *errors.Cx, max: usize, unique: bool) errors.Refused!json.Value {
+     const raw = switch (try read(conn, cx.a, max)) {
+         .ok => |b| b,
+         .refused => |message| return cx.refuse(message),
+     };
+-    return switch (try json.parse(cx.a, if (raw.len == 0) "{}" else raw)) {
++    const bytes = if (raw.len == 0) "{}" else raw;
++    if (unique) return switch (try json.parseUnique(cx.a, bytes)) {
++        .ok => |v| v,
++        .err => |message| cx.refuse(message),
++    };
++    return switch (try json.parse(cx.a, bytes)) {
+         .ok => |v| v,
+         .err => |message| cx.other(message),
+     };
+--- a/zig/src/server/json.zig
++++ b/zig/src/server/json.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const Allocator = std.mem.Allocator;
+
++pub const parseUnique = @import("json_parse.zig").parseUnique;
+ pub const parse = @import("json_parse.zig").parse;
+ pub const scanStrings = @import("json_parse.zig").scanStrings;
+ pub const StringVisitor = @import("json_parse.zig").StringVisitor;
+@@ -178,3 +179,17 @@
+     _ = @import("json_parse.zig");
+     _ = @import("json_write.zig");
+ }
++
++test "Ergo request parser rejects repeated JSON names including escapes at any depth" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    for ([_][]const u8{
++        "{\"tool_choice\":\"required\",\"tool_choice\":\"auto\"}",
++        "{\"tools\":[{\"function\":{\"strict\":true,\"str\\u0069ct\":false}}]}",
++    }) |data| {
++        try std.testing.expect((try parseUnique(a, data)) == .err);
++        try std.testing.expect((try parse(a, data)) == .ok);
++    }
++    try std.testing.expect((try parseUnique(a, "{\"a\":{\"k\":1},\"b\":{\"k\":2}}")) == .ok);
++}
+--- a/zig/src/server/json_parse.zig
++++ b/zig/src/server/json_parse.zig
+@@ -17,19 +17,25 @@
+
+ /// Decode ``bytes`` as UTF-8 (a BOM dropped, surrogates passed) and parse one JSON document.
+ pub fn parse(a: Allocator, bytes: []const u8) Allocator.Error!Result {
+-    return parseWalk(a, bytes, null, null);
++    return parseWalk(a, bytes, null, null, false);
++}
++
++/// On routes where duplicate policy fields could erase constraints, reject them
++/// while reading decoded names, including equivalent Unicode escapes.
++pub fn parseUnique(a: Allocator, bytes: []const u8) Allocator.Error!Result {
++    return parseWalk(a, bytes, null, null, true);
+ }
+
+ /// Parse one complete document, visiting every decoded object key and string value before duplicate insertion.
+ pub fn scanStrings(a: Allocator, bytes: []const u8, context: *anyopaque, visit: StringVisitor) Allocator.Error!Result {
+-    return parseWalk(a, bytes, context, visit);
+-}
+-
+-fn parseWalk(a: Allocator, bytes: []const u8, context: ?*anyopaque, visit: ?StringVisitor) Allocator.Error!Result {
++    return parseWalk(a, bytes, context, visit, false);
++}
++
++fn parseWalk(a: Allocator, bytes: []const u8, context: ?*anyopaque, visit: ?StringVisitor, unique: bool) Allocator.Error!Result {
+     var text = bytes;
+     if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) text = text[3..];
+     if (try utf8Error(a, text, if (text.ptr == bytes.ptr) 0 else 3)) |message| return .{ .err = message };
+-    var p: Parser = .{ .a = a, .s = text, .context = context, .visit = visit };
++    var p: Parser = .{ .a = a, .s = text, .context = context, .visit = visit, .unique = unique };
+     const start = p.skip(0);
+     const value = p.value(start, 0) catch |e| switch (e) {
+         error.OutOfMemory => return error.OutOfMemory,
+@@ -86,6 +92,7 @@
+     message: []const u8 = "",
+     context: ?*anyopaque = null,
+     visit: ?StringVisitor = null,
++    unique: bool = false,
+
+     fn skip(p: *const Parser, at: usize) usize {
+         var i = at;
+@@ -265,6 +272,7 @@
+         while (true) {
+             if (i >= p.s.len or p.s[i] != '"') return p.syntax("Expecting property name enclosed in double quotes", i);
+             const key = try p.string(i + 1);
++            if (p.unique and o.contains(key)) return p.syntax("Duplicate JSON key", i);
+             i = p.skip(p.pos);
+             if (i >= p.s.len or p.s[i] != ':') return p.syntax("Expecting ':' delimiter", i);
+             i = p.skip(i + 1);
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -52,7 +52,7 @@
+ pub fn post(srv: *Server, conn: *Conn, a: Allocator, is_chat: bool) void {
+     const startup_at = @import("core").startup_receipt.offset();
+     var cx: Cx = .{ .a = a };
+-    const body = http_body.readJsonMax(conn, &cx, @import("audio.zig").bodyLimit(srv.info)) catch {
++    const body = http_body.readJsonPolicy(conn, &cx, @import("audio.zig").bodyLimit(srv.info), is_chat and @import("reply_text.zig").isErgo(srv.markers)) catch {
+         const err = errorBody(a, &cx, if (is_chat) "messages" else "prompt") catch return;
+         return routes.sendValue(conn, a, cx.status(), wrapError(a, err) catch return);
+     };
+@@ -129,6 +129,7 @@
+     if (is_chat) {
+         input.messages = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
+         input.prefill = try @import("prefill.zig").asked(cx, body, input.messages);
++        if (@import("reply_text.zig").isErgo(srv.markers)) try @import("ergo_constraints.zig").checkChoice(cx, body);
+         input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, body.get("tools"), body.get("tool_choice")) else try tool_specs.active(cx, body.get("tools"), body.get("tool_choice"));
+     } else if (body.get("messages")) |m| if (m == .array and m.array.len > 0) {
+         input.messages = try messages.normalizeWith(cx, m, "system", srv.needs_user_after_tool, srv.media());
+@@ -412,6 +413,7 @@
+         tools: bool,
+         prompt_len: usize,
+         opened: bool = false,
++        early_role: bool = false,
+         pending: std.ArrayList(Value) = .empty, // research progress waits for actual engine admission
+
+         fn begin(ctx: *anyopaque, _: usize) error{Closed}!void {
+@@ -420,6 +422,7 @@
+             const r = s.run;
+             try r.out.vt.open(r.out.ctx, s.prompt_len);
+             s.opened = true;
++            if (s.early_role) try r.prose();
+             if (!s.tools and r.is_chat) try r.emit(r.chunk(roleDelta(r.a) catch return error.Closed, null) catch return error.Closed);
+             for (s.pending.items) |delta| try call(ctx, delta);
+             s.pending.clearRetainingCapacity();
+@@ -515,6 +518,7 @@
+         var handed = false; // generate gives the preparing count back from here on
+         defer if (!handed) r.srv.release(prepared.preparing, prepared.request);
+         var sink_state: StreamSink = .{ .run = r, .tools = tools, .prompt_len = prepared.prompt_len };
++        sink_state.early_role = tools and r.is_chat and prepared.request.structure != null and @import("reply_text.zig").isErgo(r.srv.markers);
+         handed = true;
+         const sink: chat.Sink = .{ .ctx = &sink_state, .call = StreamSink.call, .begin = StreamSink.begin, .progress = StreamSink.progress, .tokens = if (r.plan.token_stream) token_stream.sinkTokens(StreamSink) else null };
+         var live = gone;
+@@ -549,7 +553,7 @@
+                 r.emit(r.chunk(.{ .string = tail }, null) catch return) catch return;
+             }
+             if (calls != null and !reply.tool_calls_streamed) {
+-                r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
++                if (!sink_state.early_role) r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
+                 const deltas = tool_parse.deltas(a, calls.?) catch return;
+                 for (deltas) |d| r.emit(r.chunk(d, null) catch return) catch return;
+             }
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -20,6 +20,7 @@
+ const grammar = @import("grammar.zig");
+ const clock = @import("clock.zig");
+ const tool_grammar = @import("tool_grammar.zig");
++const ergo_constraints = @import("ergo_constraints.zig");
+ const chunk_plan = @import("chunk_plan.zig");
+ const log = @import("log.zig");
+ const extra_eos = @import("extra_eos.zig");
+@@ -311,8 +312,8 @@
+     pub fn admitToolChoice(srv: *Server, cx: *Cx, f: Value, tools: []const Value) errors.Refused!void {
+         if (tools.len == 0) return;
+         const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
+-        // Generic grammars constrain <tool_call>, not Ergo's <ctrl3> envelope.
+-        if (reply_text.isErgo(srv.markers)) {
++        if (reply_text.isErgo(srv.markers)) try ergo_constraints.checkFlags(cx, tools);
++        if (reply_text.isErgo(srv.markers) and !srv.info.capability(.structures)) {
+             if (required) return cx.fail(.request, "backend '{s}' cannot enforce tool_choice required or a named function with Ergo's tool markers", .{srv.backendName()});
+             if (tool_grammar.autoWanted(tools, false)) return cx.fail(.request, "backend '{s}' cannot enforce strict=true with Ergo's tool markers", .{srv.backendName()});
+         }
+@@ -326,15 +327,31 @@
+         const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
+         const one_call = if (f.get("tool_call_single")) |x| x.truthy() else false;
+         const all = has_tools and !required and (tool_grammar.autoAllEnv() catch return cx.fail(.server, "invalid TF_DSV41_TOOL_GRAMMAR: expected 0 or 1", .{}));
+-        if (has_tools and (required or reply_text.isErgo(srv.markers))) try srv.admitToolChoice(cx, f, tools);
+-        if (all and reply_text.isErgo(srv.markers)) return cx.refuse("TENSORFOLD_TOOL_GRAMMAR cannot enforce strict tools with Ergo's tool markers");
++        const ergo = reply_text.isErgo(srv.markers);
++        if (has_tools and (required or ergo)) try srv.admitToolChoice(cx, f, tools);
++        const output = try grammar.spec(cx, f);
++        const auto = has_tools and !required and tool_grammar.autoWanted(tools, all);
++        if (ergo) {
++            if (required and (!has_tools or tools.len == 0)) return cx.refuse("tool_choice requires a tool call, but the request offers no tools");
++            if (has_tools and output != null) return cx.refuse("Ergo cannot combine active tools with response_format or a guided output grammar");
++            if ((required or auto or output != null) and thinking and srv.close_id == null)
++                return cx.refuse("Ergo constrained thinking requires the <ctrl2> closing token");
++            if (required or auto) {
++                if (!srv.info.capability(.structures)) return cx.refuse("TENSORFOLD_TOOL_GRAMMAR cannot enforce strict tools with Ergo's tool markers");
++                if (srv.text.tokenId("<ctrl3>") == null or srv.text.tokenId("<ctrl4>") == null)
++                    return cx.refuse("Ergo constrained tools require <ctrl3> and <ctrl4> tokens");
++                try ergo_constraints.checkTools(cx, tools);
++            }
++            try ergo_constraints.checkResponse(cx, f);
++        }
+         if (has_tools and required) {
+             request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
+-        } else if (has_tools and srv.info.capability(.structures) and tool_grammar.autoWanted(tools, all) and srv.grammarCompiler() != null) {
+-            // auto with a strict tool (any, TENSORFOLD_TOOL_GRAMMAR=1): text or calls; no grammar library, no grammar
++        } else if (auto and srv.info.capability(.structures) and (ergo or srv.grammarCompiler() != null)) {
++            // Never downgrade a requested Ergo constraint if the library cannot be loaded.
+             request.structure = try tool_grammar.optionalStructure(srv, cx, tools, all, !one_call, thinking);
+-        }
+-        if (try grammar.spec(cx, f)) |s| {
++            if (ergo and request.structure == null) return cx.refuse("Ergo strict tools require a token grammar");
++        }
++        if (output) |s| {
+             if (!srv.info.capability(.structures)) return cx.refuse("structured output (response_format and the guided_* fields) is not supported by this engine yet");
+             if (s.text.len > grammar.max_text) return cx.fail(.request, "{s}: the grammar is {d} bytes, more than the {d} KiB a grammar may be", .{ s.field, s.text.len, grammar.max_text / 1024 });
+             const st = try srv.compiledStructure(cx, s.kind, s.text, s.field, thinking);
+--- a/zig/src/server/tool_grammar.zig
++++ b/zig/src/server/tool_grammar.zig
+@@ -15,7 +15,7 @@
+ const Allocator = std.mem.Allocator;
+
+ /// The template's call envelope, with XML parameters or JSON arguments.
+-pub const Style = enum { xml, json, gemma, glm, minimax, deepseek };
++pub const Style = enum { xml, json, gemma, glm, minimax, deepseek, ergo };
+
+ const probe = "tfprobe_fn";
+ const key = "tfprobe_k";
+@@ -44,9 +44,10 @@
+
+ /// The grammar for a reply that must call one of `tools`: one call, or (`parallel`) one or more, then the end.
+ pub fn structure(srv: *Server, cx: *Cx, tools: []const Value, parallel: bool, thinking: bool) errors.Refused!api.Structure {
+-    const rendered = try probed(srv, cx);
++    const ergo = @import("reply_text.zig").isErgo(srv.markers);
++    const rendered = if (ergo) "" else try probed(srv, cx);
+     if (@import("chat_inkling2.zig").enabled(srv) and inkling.isNative(rendered, probe)) return native(srv, cx, tools, parallel, thinking);
+-    const s = style(rendered) orelse .json; // unrecognized markup uses the canonical call form the parser accepts
++    const s: Style = if (ergo) .ergo else style(rendered) orelse .json; // unrecognized markup uses the canonical call form the parser accepts
+     const markup = lfm2.isStyle(rendered, probe, key);
+     // measured for one call: parallel calls repeat that call's rule, and the limit counts each tool once
+     const once = if (markup) try lfmBuild(cx, tools, false) else try build(cx.a, s, tools, false);
+@@ -72,9 +73,10 @@
+
+ /// An auto reply's grammar: free text or calls, strict tools' arguments in their schema; null for LFM2's markup.
+ pub fn optionalStructure(srv: *Server, cx: *Cx, tools: []const Value, all: bool, parallel: bool, thinking: bool) errors.Refused!?api.Structure {
+-    const rendered = try probed(srv, cx);
++    const ergo = @import("reply_text.zig").isErgo(srv.markers);
++    const rendered = if (ergo) "" else try probed(srv, cx);
+     if (lfm2.isStyle(rendered, probe, key)) return null; // its call list is one grammar rule, not a tag a trigger opens
+-    const s = style(rendered) orelse .json;
++    const s: Style = if (ergo) .ergo else style(rendered) orelse .json;
+     const once = try optional(cx.a, s, tools, all, false);
+     try fits(cx, once);
+     const text = if (parallel) try optional(cx.a, s, tools, all, true) else once;
+@@ -180,7 +182,7 @@
+     const calls = try a.alloc(Value, tools.len);
+     for (tools, calls) |t, *c| {
+         const constrained = all or strict(t);
+-        c.* = try call(a, s, try tool_specs.toolName(a, t), if (constrained) try parameters(a, t) else try anyObject(a), constrained);
++        c.* = try call(a, s, try tool_specs.toolName(a, t), if (constrained) try parametersWithDefault(a, t, s == .ergo) else try anyObject(a), constrained);
+     }
+     if (calls.len == 1) return calls[0];
+     return node(a, "or", &.{.{ "elements", .{ .array = calls } }});
+@@ -193,7 +195,7 @@
+
+ /// A call tag for the non-DSML styles: the opener all calls share, what follows it in each call, the closer.
+ fn callTag(a: Allocator, s: Style, tools: []const Value, all: bool) Allocator.Error!Value {
+-    const open: []const u8 = if (s == .gemma) "<|tool_call>" else "<tool_call>";
++    const open: []const u8 = if (s == .gemma) "<|tool_call>" else if (s == .ergo) "<ctrl3>" else "<tool_call>";
+     const bodies = try a.alloc(Value, tools.len);
+     var close: []const u8 = "";
+     for (tools, bodies) |t, *b| {
+@@ -227,6 +229,15 @@
+             try constant(a, "</tool_call>"),
+         }),
+         .gemma => try list(a, &.{ try constant(a, try std.fmt.allocPrint(a, "<|tool_call>call:{s}", .{name})), try arguments(a, schema, "json"), try constant(a, "<tool_call|>") }),
++        // Keep arguments as their own schema root. The compact wrapper is Ergo's template;
++        // closing markers are generated by the model, never spliced into decoded output.
++        .ergo => try list(a, &.{
++            try constant(a, "<ctrl3>"),
++            try constant(a, try std.fmt.allocPrint(a, "{{\"name\":{f},\"arguments\":", .{std.json.fmt(name, .{})})),
++            try arguments(a, schema, "json"),
++            try constant(a, "}"),
++            try constant(a, "<ctrl4>"),
++        }),
+         .json => blk: {
+             const props = try json.newObject(a);
+             const fixed = try json.newObject(a);
+@@ -255,11 +266,19 @@
+
+ /// The tool's parameter schema (OpenAI's function.parameters, a bare tool's parameters or input_schema).
+ pub fn parameters(a: Allocator, tool: Value) Allocator.Error!Value {
++    return parametersWithDefault(a, tool, false);
++}
++
++fn parametersWithDefault(a: Allocator, tool: Value, closed: bool) Allocator.Error!Value {
+     const function = if (tool.get("function")) |f| (if (f == .object) f else tool) else tool;
+     for ([_][]const u8{ "parameters", "input_schema" }) |k| if (function.get(k)) |p| if (p == .object) return p;
+     const empty = try json.newObject(a);
+     try empty.put(a, "type", .{ .string = "object" });
+     try empty.put(a, "properties", .{ .object = try json.newObject(a) });
++    if (closed) {
++        try empty.put(a, "required", .{ .array = &.{} });
++        try empty.put(a, "additionalProperties", .{ .bool = false });
++    }
+     return .{ .object = empty };
+ }
+
+--- a/zig/src/server/tool_grammar_xgrammar_test.zig
++++ b/zig/src/server/tool_grammar_xgrammar_test.zig
+@@ -256,3 +256,38 @@
+ test {
+     _ = @import("structural_tag_xgrammar_test.zig");
+ }
++
++test "auto tools through xgrammar: native Ergo required, named and strict calls" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const l = try Lib.open(a);
++    defer l.f.close(l.h);
++    const tools = (try json.parse(a, offered)).ok.array;
++    const valid = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"x\",\"n\":4}}<ctrl4>";
++    const clock_reply = "<ctrl3>{\"name\":\"now\",\"arguments\":{\"tz\":\"UTC\"}}<ctrl4>";
++    for ([_]enum { required, named, auto }{ .required, .named, .auto }) |mode| {
++        const text = switch (mode) {
++            .required => try tool_grammar.build(a, .ergo, tools, true),
++            .named => try tool_grammar.build(a, .ergo, tools[0..1], false),
++            .auto => try tool_grammar.optional(a, .ergo, tools, false, false),
++        };
++        var err: [512]u8 = @splat(0);
++        const g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
++            std.debug.print("Ergo compile failure: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g, valid));
++        try std.testing.expectEqual(mode == .auto, try l.admits(g, "answer"));
++        try std.testing.expectEqual(mode != .named, try l.admits(g, clock_reply));
++        try std.testing.expectEqual(mode == .required, try l.admits(g, valid ++ clock_reply));
++        for ([_][]const u8{
++            "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"x\"}}<ctrl4>",
++            "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"x\",\"n\":\"bad\"}}<ctrl4>",
++            "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"x\",\"n\":7,\"more\":1}}<ctrl4>",
++            "<ctrl3>{\"name\":\"other\",\"arguments\":{}}<ctrl4>",
++            valid[0 .. valid.len - "<ctrl4>".len],
++        }) |bad| try std.testing.expect(!try l.admits(g, bad));
++    }
++}
+--- a/zig/src/server/tool_required_test.zig
++++ b/zig/src/server/tool_required_test.zig
+@@ -29,6 +29,8 @@
+         return out.toOwnedSlice(g);
+     }
+     fn tokenId(_: *anyopaque, s: []const u8) ?u32 {
++        if (std.mem.eql(u8, s, "<ctrl3>")) return 10;
++        if (std.mem.eql(u8, s, "<ctrl4>")) return 11;
+         return if (std.mem.eql(u8, s, "<tool_call>")) 28 else null;
+     }
+     fn tokenString(_: *anyopaque, g: std.mem.Allocator, id: u32) std.mem.Allocator.Error![]u8 {
+@@ -533,3 +535,145 @@
+         try std.testing.expectEqualStrings("sequence", (try value(g, required.structure.?.text)).get("format").?.strField("type").?);
+     };
+ }
++
++test "required tools: Ergo routes required, named and strict auto through the native grammar" {
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const g = arena.allocator();
++    var stub: Stub = .{};
++    var text: Text = .{};
++    var compile: Compile = .{};
++    var compiler = compile.compiler();
++    const srv = try Server.init(a, std.testing.io, stub.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"} }, null);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    srv.info.structures = true;
++    srv.grammars = &compiler;
++    srv.close_id = 9;
++    const offered = (try value(g, @import("tool_grammar_auto_test.zig").offered)).array;
++    for ([_][]const u8{ "{\"tool_call_required\":true}", "{\"tool_call_required\":true,\"tool_call_single\":true}", "{}" }, 0..) |input, i| {
++        var cx: errors.Cx = .{ .a = g };
++        var request: api.Request = .{ .prompt = &.{1}, .max_tokens = 200 };
++        try srv.checkFeatures(&cx, try value(g, input), true, true, &.{1}, if (i == 1) offered[0..1] else offered, &request);
++        defer srv.release(false, request);
++        const st = request.structure orelse return error.MissingGrammar;
++        try std.testing.expectEqualStrings("tool_choice", st.field);
++        try std.testing.expectEqual(@as(?u32, 9), st.after);
++        try std.testing.expect(std.mem.indexOf(u8, st.text, "<ctrl3>") != null);
++        try std.testing.expect(std.mem.indexOf(u8, st.text, "<ctrl4>") != null);
++        try std.testing.expect(std.mem.indexOf(u8, st.text, "<tool_call>") == null);
++        try std.testing.expect((std.mem.indexOf(u8, st.text, "now") == null) == (i == 1));
++    }
++}
++
++test "required tools: Ergo never replaces a tool grammar or drops a strict constraint" {
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const g = arena.allocator();
++    var stub: Stub = .{};
++    var text: Text = .{};
++    var compile: Compile = .{};
++    var compiler = compile.compiler();
++    const srv = try Server.init(a, std.testing.io, stub.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"} }, null);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    srv.info.structures = true;
++    srv.grammars = &compiler;
++    const offered = (try value(g, @import("tool_grammar_auto_test.zig").offered)).array;
++    const req = try value(g, "{\"tool_call_required\":true}");
++    const auto = try value(g, "{}");
++    var cx: errors.Cx = .{ .a = g };
++    var request: api.Request = .{ .prompt = &.{1}, .max_tokens = 200 };
++    const conflict = try value(g, "{\"tool_call_required\":true,\"response_format\":{\"type\":\"json_object\"}}");
++    try std.testing.expectError(error.Refused, srv.checkFeatures(&cx, conflict, true, false, &.{1}, offered, &request));
++    try std.testing.expect(std.mem.indexOf(u8, cx.message, "response_format") != null);
++    try std.testing.expect(request.structure == null);
++    try std.testing.expectError(error.Refused, srv.checkFeatures(&cx, req, true, true, &.{1}, offered, &request));
++    try std.testing.expect(std.mem.indexOf(u8, cx.message, "<ctrl2>") != null);
++    for ([_][]const u8{
++        "[{\"name\":\"x\",\"strict\":\"true\"}]",
++        "[{\"name\":\"x\",\"strict\":true,\"parameters\":false}]",
++        "[{\"name\":\"x\",\"strict\":true,\"parameters\":{\"type\":\"array\"}}]",
++        "[{\"name\":\"x\",\"strict\":true},{\"name\":\"x\"}]",
++        "[{\"name\":\"<ctrl4>\",\"strict\":true}]",
++    }) |bad| {
++        try std.testing.expectError(error.Refused, srv.checkFeatures(&cx, auto, true, false, &.{1}, (try value(g, bad)).array, &request));
++        try std.testing.expectEqual(@as(u16, 400), cx.status());
++        try std.testing.expect(request.structure == null);
++    }
++    srv.grammars = null;
++    srv.grammar_problem = "test compiler unavailable";
++    try std.testing.expectError(error.Refused, srv.checkFeatures(&cx, auto, true, false, &.{1}, offered, &request));
++    try std.testing.expect(std.mem.indexOf(u8, cx.message, "compiler unavailable") != null);
++    try std.testing.expect(request.structure == null);
++}
++
++test "required tools: Ergo rejects malformed choices and unsupported strict response schemas" {
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const g = arena.allocator();
++    var stub: Stub = .{};
++    var text: Text = .{};
++    const srv = try Server.init(a, std.testing.io, stub.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"} }, null);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    srv.info.structures = true;
++    var cx: errors.Cx = .{ .a = g };
++    for ([_][]const u8{
++        "\"named\"",
++        "{\"type\":\"function\",\"name\":\"now\"}",
++        "{\"mode\":\"function\",\"function\":{\"name\":\"now\"}}",
++        "{\"type\":\" function \",\"function\":{\"name\":\"now\"}}",
++        "{\"type\":\"function\",\"function\":{\"name\":12}}",
++    }) |choice| {
++        try std.testing.expectError(error.Refused, openai.chatInput(srv, &cx, try body(&cx, false, choice)));
++        try std.testing.expect(cx.kind == .request);
++    }
++    for ([_]bool{ false, true }) |response| {
++        const choice = if (response) "{\"type\":\"function\",\"name\":\"now\"}" else "{\"type\":\"function\",\"function\":{\"name\":\"now\"}}";
++        const input = try openai.chatInput(srv, &cx, try body(&cx, response, choice));
++        try std.testing.expect(input.fields.get("tool_call_required").?.truthy());
++        try std.testing.expectEqual(@as(usize, 1), input.tools.len);
++        try std.testing.expectEqualStrings("now", input.tools[0].get("function").?.strField("name").?);
++    }
++    var request: api.Request = .{ .prompt = &.{1}, .max_tokens = 200 };
++    const bad =
++        \\{"response_format":{"type":"json_schema","json_schema":{"strict":true,"schema":{"type":"object","unevaluatedProperties":false}}}}
++    ;
++    try std.testing.expectError(error.Refused, srv.checkFeatures(&cx, try value(g, bad), false, false, &.{1}, &.{}, &request));
++    try std.testing.expect(std.mem.indexOf(u8, cx.message, "strict") != null);
++}
++
++test "required tools: Ergo requires offered tools and an unambiguous strict schema" {
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const g = arena.allocator();
++    var stub: Stub = .{};
++    var text: Text = .{};
++    const srv = try Server.init(a, std.testing.io, stub.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"} }, null);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    srv.info.structures = true;
++    var request: api.Request = .{ .prompt = &.{1}, .max_tokens = 200 };
++    var cx: errors.Cx = .{ .a = g };
++    try std.testing.expectError(error.Refused, srv.checkFeatures(&cx, try value(g, "{\"tool_call_required\":true}"), false, false, &.{1}, &.{}, &request));
++    try std.testing.expect(std.mem.indexOf(u8, cx.message, "no tools") != null);
++    const malformed =
++        \\{"response_format":{"type":"json_object","json_schema":{"strict":true,"schema":{"type":"object"}}}}
++    ;
++    try std.testing.expectError(error.Refused, srv.checkFeatures(&cx, try value(g, malformed), false, false, &.{1}, &.{}, &request));
++    try std.testing.expect(std.mem.indexOf(u8, cx.message, "strict") != null);
++    for ([_][]const u8{
++        \\[{"type":"function","function":{"name":"calc","strict":true,"parameters":{"type":"object","properties":{"n":{"type":"integer","minimum":7}},"required":["n"],"additionalProperties":false}}}]
++        ,
++        \\[{"name":"calc","strict":true,"input_schema":{"type":"object","properties":{},"required":[],"additionalProperties":true}}]
++        ,
++        \\[{"type":"function","strict":true,"function":{"name":"calc"}}]
++        ,
++    }) |bad| {
++        const offered = (try value(g, bad)).array;
++        try std.testing.expectError(error.Refused, srv.checkFeatures(&cx, try value(g, "{}"), true, false, &.{1}, offered, &request));
++        try std.testing.expect(std.mem.indexOf(u8, cx.message, "strict") != null);
++        try std.testing.expect(request.structure == null);
++    }
++}
+--- a/zig/build/grammar.zig
++++ b/zig/build/grammar.zig
+@@ -51,6 +51,21 @@
+         const real_step = b.step("test-grammar-real-budget-host", "Real Qwen3.8 fixed/client budget policy, cache isolation, masks and server refusals, CPU only");
+         real_step.dependOn(&run.step);
+         real_step.dependOn(&mask_checks.step);
++        const ergo = @import("server.zig").plain(b, "zig/src/server/grammar_ergo_test.zig", b.graph.host, .debug, lanes);
++        ergo.addOptions("grammar_real_budget", real_options);
++        ergo.addImport("ergo_masked_head", b.createModule(.{
++            .root_source_file = b.path("zig/src/families/ergo/masked_head.zig"),
++            .target = b.graph.host,
++            .imports = &.{.{ .name = "lanes", .module = lanes }},
++        }));
++        const ergo_run = b.addRunArtifact(b.addTest(.{ .root_module = ergo, .filters = &.{"real Ergo grammar:"} }));
++        ergo_run.has_side_effects = true;
++        const route = @import("server.zig").plain(b, "zig/src/server/ergo_route_test.zig", b.graph.host, .debug, lanes);
++        route.addOptions("grammar_real_budget", real_options);
++        const route_run = b.addRunArtifact(b.addTest(.{ .root_module = route, .filters = &.{"real Ergo route:"} }));
++        route_run.has_side_effects = true;
++        b.step("test-grammar-ergo-route", "Ergo OpenAI JSON and SSE with real grammar and an untrusted CPU engine").dependOn(&route_run.step);
++        b.step("test-grammar-ergo", "Ergo constrained tools with the real tokenizer, CPU only").dependOn(&ergo_run.step);
+     }
+     const walk = @import("server.zig").plain(b, "zig/src/server/tool_grammar_xgrammar_test.zig", b.graph.host, .debug, lanes);
+     walk.addOptions("grammar_library", options);

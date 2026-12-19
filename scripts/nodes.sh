@@ -36,27 +36,24 @@ wssh_n() {
 }
 
 compute_patches_hash() {
-  {
+  local p
+  local -a patches
+  # shellcheck source=../patches/series.sh
+  source "$REPO_ROOT/patches/series.sh" || return 1
+  ergo_patch_series "$REPO_ROOT/patches" || return 1
+  (
     printf 'repo=%s\nref=%s\nzig=%s\nsm=%s\ncpu=%s\ncodebook=%s\n' "$TF_REPO" "$TF_REF" "$ZIG_VERSION" "$SM" "$ZIG_CPU" "$ERGO_CODEBOOK"
-    sha256sum "$REPO_ROOT/docker/Dockerfile"
-    shopt -s nullglob
-    local ps=("$REPO_ROOT"/patches/engine/*.patch)
-    for p in "${ps[@]}"; do
-      printf 'engine/%s ' "${p##*/}"
-      sha256sum "$p" | awk '{print $1}'
+    sha256sum < "$REPO_ROOT/docker/Dockerfile" || exit 1
+    sha256sum < "$REPO_ROOT/patches/series.sh" || exit 1
+    for p in "${patches[@]}"; do
+      printf '%s ' "${p#"$REPO_ROOT/patches/"}"
+      sha256sum < "$p" || exit 1
     done
-    if [[ "${ERGO_MCG:-0}" != 1 ]]; then
-      local pm=("$REPO_ROOT"/patches/engine-mul1/*.patch)
-      for p in "${pm[@]}"; do
-        printf 'engine-mul1/%s ' "${p##*/}"
-        sha256sum "$p" | awk '{print $1}'
-      done
-    fi
-  } | sha256sum | awk '{print substr($1, 1, 12)}'
+  ) | sha256sum | awk '{print substr($1, 1, 12)}'
 }
 
 resolve_image() {
-  PATCHES_HASH=$(compute_patches_hash)
+  PATCHES_HASH=$(compute_patches_hash) || return 1
   if [[ -z "${IMAGE:-}" ]]; then
     IMAGE="${IMAGE_REPO}:${PATCHES_HASH}"
   fi

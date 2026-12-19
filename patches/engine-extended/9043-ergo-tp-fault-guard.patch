@@ -1,0 +1,414 @@
+--- a/zig/src/families/ergo/engine.zig
++++ b/zig/src/families/ergo/engine.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const tp = @import("tp");
++const tp_guard = @import("tp_guard.zig");
+ const lanes = @import("lanes");
+ const masked = @import("masked_head.zig");
+ const load_ = @import("load.zig");
+@@ -115,6 +116,7 @@
+             try e.s.synchronize();
+         }
+
++        try tp_guard.check(e.session);
+         if (rank == 0) {
+             std.log.info("ergo ready: TP={d}, context={d}, slots={d}, {s} KV={d:.2} GiB/rank, roce_max={d} KiB, dspark={s}", .{
+                 world,
+@@ -171,6 +173,7 @@
+             .checkpoint_bytes = if (e.checkpoints) |*bank| bank.layout.bytes() else 0,
+             .draft_bytes = if (e.dr) |dr| dr.kv_bytes else 0,
+         });
++        try tp_guard.check(e.session);
+     }
+
+     pub fn rankReports(e: *const Engine) ?[4]RankReport {
+@@ -184,7 +187,8 @@
+             try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, e.s.handle), "ergo local KV snapshot");
+         }
+         pub fn sync(io: SnapshotIO) !void {
+-            try io.e.s.synchronize();
++            // Bank.transfer only validates a saved ticket after this returns.
++            try tp_guard.synchronize(io.e.s, io.e.session);
+         }
+     };
+
+@@ -197,7 +201,10 @@
+             if (ss.cfg.rank != 0) _ = try cmd.agree(tp.sock, &ss.plan, .failed);
+             return err;
+         };
+-        return cmd.agreeObserved(tp.sock, &ss.plan, if (ok) .ok else .stale, &e.census.receipts);
++        const agreed = try cmd.agreeObserved(tp.sock, &ss.plan, if (ok) .ok else .stale, &e.census.receipts);
++        // A fault can appear while rank 0 waits for the other three receipts.
++        if (ss.cfg.rank == 0 or !ok) try tp_guard.check(e.session);
++        return agreed;
+     }
+
+     pub fn snapshot(e: *Engine, action: snap.Action, key: snap.Key) !bool {
+@@ -231,6 +238,7 @@
+         try e.send(e.words.items);
+         try e.model.decode(e.s, rows, .argmax);
+         try e.model.argmaxTo(e.s, rows.len, e.ids[0..rows.len]);
++        try tp_guard.check(e.session);
+     }
+
+     fn packRule(r: cuda.sample.Rule) [4]i64 {
+@@ -355,6 +363,8 @@
+             try e.model.ev_vdone.record(e.s);
+             e.model.ev_vdone_valid = true;
+             try e.model.sampleDistTo(e.s, rows.len, e.sampled[0..rows.len]);
++            // Do not turn a failed collective's sentinel into a fallback plan.
++            try tp_guard.check(e.session);
+             if (mode == .dist_nucleus and e.model.useDistNucFast()) {
+                 // R45: 100% bit-exact reachability filter — skip sparse fallback on 0xFFFF_FFFF rows
+                 // strictly unreachable from their stream root along already-certified sampled tokens.
+@@ -400,6 +410,7 @@
+                     e.nuc_fast_fb_rows += fb_cnt;
+                     try e.send(&.{ @backingInt(Op.sample_fallback), @intCast(rows.len), 2, @bitCast(fb_mask) });
+                     try e.model.sampleFallbackNucSparse(e.s, rows.len, fb_mask, e.sampled[0..rows.len]);
++                    try tp_guard.check(e.session);
+                     try e.model.ev_vdone.record(e.s);
+                 }
+             } else if (mode == .dist_sample) {
+@@ -419,11 +430,13 @@
+                         try e.send(&.{ @backingInt(Op.sample_fallback), @intCast(rows.len) });
+                         try e.model.sampleFallback(e.s, rows.len, e.sampled[0..rows.len]);
+                     }
++                    try tp_guard.check(e.session);
+                 }
+             }
+         } else {
+             try e.model.decode(e.s, rows, .logits_bf16);
+             try e.model.sampleTo(e.s, rules, metas, e.sampled[0..rows.len]);
++            try tp_guard.check(e.session);
+         }
+     }
+
+@@ -450,6 +463,9 @@
+             },
+             .dist_sample, .dist_nucleus, .dist_pure_t, .dist_pure_t_rej, .dist_nucleus_rej => unreachable,
+         }
++        // A pinned intermediate chunk is still asynchronous. Check published
++        // faults now and again at its existing timed or final wait.
++        try tp_guard.check(e.session);
+     }
+
+     pub fn validateMask(e: *const Engine, mask: []const u32) !void {
+@@ -473,7 +489,7 @@
+     // [rank][row][local_vocab] layout is already in global token order,
+     // including when the regular sampler would run its unpack kernel.
+     fn downloadMasked(e: *Engine, dst: []u16) !void {
+-        try e.s.synchronize();
++        try tp_guard.synchronize(e.s, e.session);
+         if (e.model.roce_multi) |rm| {
+             if (rm.zeroCopyPartialRecv()) |pair| return masked.copyMapped(dst, e.model.b.recv, pair, rm.zc_mapping);
+         }
+@@ -508,15 +524,19 @@
+         if (entry) |dst| {
+             try e.downloadMasked(dst.logits);
+             dst.ready = p0 + 1;
++            return;
+         } else if (rule) |sample| {
+             try e.model.sampleTo(e.s, &.{sample}, &.{@intCast(p0)}, e.sampled[0..1]);
+         } else {
+             try e.model.argmaxTo(e.s, 1, e.ids[0..1]);
+         }
++        try tp_guard.check(e.session);
+     }
+
+     pub fn firstMasked(e: *Engine, slot: u32, position: u64, mask: []const u32, settings: ?lanes.Sampling) !u32 {
+-        return e.masked_rows.take(e.gpa, slot, position, mask, settings);
++        const token = try e.masked_rows.take(e.gpa, slot, position, mask, settings);
++        try tp_guard.check(e.session);
++        return token;
+     }
+
+     /// Reuse the regular full-logit TP plan; no rank samples ahead of the mask.
+@@ -580,12 +600,15 @@
+         if (relocs.len > 0) {
+             try e.model.compactKv(e.s, relocs);
+         }
+-        return try dr.draftAsync(e.s, tokens, pos0, slots, if (any_coupled) smeta else null, K, want_out, want_conf);
++        const submitted = try dr.draftAsync(e.s, tokens, pos0, slots, if (any_coupled) smeta else null, K, want_out, want_conf);
++        if (dr.h_stage == null) try tp_guard.check(e.session);
++        return submitted;
+     }
+
+     pub fn finishDraft(e: *Engine, S: usize, K: usize, out: []i32, out_conf: []f32, out_alts: ?[]dspark.Drafter.AltStep, out_sib: ?[]dspark.Drafter.SibExtra) !void {
+         const dr = e.dr orelse return error.NoDraftHead;
+         try dr.finishDraft(e.s, S, K, out, out_conf, out_alts, out_sib);
++        try tp_guard.check(e.session);
+     }
+
+     pub fn draft(e: *Engine, tokens: []const i64, pos0: []const u32, slots: []const u32, smeta: ?[]const dspark.SampleMeta, block_k: usize, out: []i32, out_conf: []f32) !void {
+@@ -602,14 +625,17 @@
+         var wbuf: [fwd.MAX_ROWS + 16]i64 = undefined;
+         while (true) {
+             const w = ss.plan.recv(&wbuf) catch |err| switch (err) {
+-                error.PeerClosed => return,
++                error.PeerClosed => return tp_guard.check(e.session),
+                 else => return err,
+             };
+             if (w.len == 0) continue;
+             const op: Op = std.enums.fromInt(Op, w[0]) orelse return error.BadPlanOp;
+             switch (op) {
+                 .stop => return,
+-                .checkpoint => _ = try e.applySnapshot(w),
++                .checkpoint => {
++                    _ = try e.applySnapshot(w);
++                    continue; // transfer and agreement already checked
++                },
+                 .forward => {
+                     if (w.len < 3) return error.BadPlanOp;
+                     const n: usize = @intCast(w[1]);
+@@ -766,6 +792,8 @@
+                 },
+                 .hello => {},
+             }
++            // Also covers pinned replay without inserting a per-plan wait.
++            try tp_guard.check(e.session);
+         }
+     }
+ };
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -6,6 +6,7 @@
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const tp = @import("tp");
++const tp_guard = @import("tp_guard.zig");
+ const config = @import("config.zig");
+ const fwd = @import("forward.zig");
+ const prefix = @import("slot_prefix.zig");
+@@ -306,7 +307,7 @@
+
+     fn prefixHint(p: *anyopaque, s: *const lanes.Stream) usize {
+         const l = of(p);
+-        if (l.free == 0 or !l.prefixes.enabled or l.failed.load(.acquire)) return 0;
++        if (l.free == 0 or !l.prefixes.enabled or l.failed.load(.acquire) or !tp_guard.healthy(l.e.session)) return 0;
+         const ids = s.prompt();
+         if (ids.len < 2 or ids.len + s.max_new > l.e.context) return 0;
+         return l.prefixes.pick(l.free, s, ids).at;
+@@ -989,7 +990,7 @@
+         // A pinned non-terminal chunk can still be running when promptChunk
+         // returns. Only a timed share needs its cost settled before reporting.
+         if (!last and s.settle_step and l.e.model.h_pf_stage != null) {
+-            l.e.s.synchronize() catch |err| {
++            tp_guard.synchronize(&l.e.s, l.e.session) catch |err| {
+                 l.poison(err);
+                 return err;
+             };
+@@ -1089,9 +1090,20 @@
+         std.log.warn("ergo backend failed ({s}), stop serving and restart all ranks", .{@errorName(err)});
+     }
+
++    // Only the lane owner may invalidate pending jobs or the idle prefix cache.
++    fn requireLive(l: *Lanes) !void {
++        if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
++        tp_guard.check(l.e.session) catch |err| {
++            l.poison(err);
++            return err;
++        };
++    }
++
+     fn ensureDraftSynced(l: *Lanes) !void {
++        if (!l.draft_pending) return l.requireLive();
++        // A scheduled draft still needs its existing finish wait. finishDraft
++        // checks the transport before any held candidate is made visible.
+         if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
+-        if (!l.draft_pending) return;
+         const n = l.draft_batch_n;
+         const K = l.draft_batch_k;
+         var out: [dspark.MAX_STREAMS * dspark.DRAFTS]i32 = undefined;
+@@ -1163,25 +1175,35 @@
+         return l.runOnePrefillChunk(s, lane, max_rows);
+     }
+
++    fn takeMasked(l: *Lanes, s: *lanes.Stream, slot: u32, position: u64, mask: []const u32) !u64 {
++        const token = l.e.firstMasked(slot, position, mask, s.sampling) catch |err| {
++            // A bad mask belongs to this request. A transport fault observed
++            // during the CPU draw invalidates every slot.
++            try l.requireLive();
++            return err;
++        };
++        return l.take(token);
++    }
++
+     fn firstFn(p: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
+         const l = of(p);
+-        if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
++        try l.requireLive();
+         if (position != s.prompt_len) return error.PositionMismatch;
+         const lane = l.lanes.get(s) orelse return error.UnknownStream;
+         if (s.grammar) |g| {
+             if (g.active) return error.MissingGrammarMask;
+-            return l.take(try l.e.firstMasked(lane.slot, position, &.{}, s.sampling));
++            return l.takeMasked(s, lane.slot, position, &.{});
+         }
+         return lane.first_handle;
+     }
+
+     fn firstMaskedFn(p: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
+         const l = of(p);
+-        if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
++        try l.requireLive();
+         if (position != s.prompt_len) return error.PositionMismatch;
+         const lane = l.lanes.get(s) orelse return error.UnknownStream;
+         if (s.grammar == null or !s.grammar.?.active or mask.len == 0) return error.MissingGrammarMask;
+-        return l.take(try l.e.firstMasked(lane.slot, position, mask, s.sampling));
++        return l.takeMasked(s, lane.slot, position, mask);
+     }
+
+     fn queueFn(_: *anyopaque, _: *lanes.Stream, _: be.Feed, _: u64) anyerror!u64 {
+@@ -1190,7 +1212,7 @@
+
+     fn readFn(p: *anyopaque, handle: u64) anyerror!u32 {
+         const l = of(p);
+-        if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
++        try l.requireLive();
+         if (handle >= l.next or l.next - handle > ring) return error.NoSuchToken;
+         return l.drawn[handle % ring];
+     }
+@@ -1682,7 +1704,7 @@
+
+     fn keepFn(p: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
+         const l = of(p);
+-        if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
++        try l.requireLive();
+         for (windows, paths) |w, path| {
+             const lane = l.lanes.getPtr(w.stream) orelse continue;
+             if (w.positions.len > 0) {
+@@ -1697,6 +1719,8 @@
+     fn heldDepthFn(p: *anyopaque, s: *lanes.Stream) u32 {
+         const l = of(p);
+         const lane = l.lanes.get(s) orelse return 0;
++        if (lane.nheld == 0 and !l.draft_pending) return 0;
++        if (l.failed.load(.acquire) or !tp_guard.healthy(l.e.session)) return 0;
+         return if (l.draft_pending) @max(lane.scheduled, lane.nheld) else lane.nheld;
+     }
+
+@@ -2434,7 +2458,7 @@
+
+ pub fn healthy(p: *anyopaque) bool {
+     const own: *Owned = @ptrCast(@alignCast(p));
+-    return !own.l.failed.load(.acquire);
++    return !own.l.failed.load(.acquire) and tp_guard.healthy(own.session);
+ }
+
+ fn followFn(p: *anyopaque) anyerror!void {
+@@ -2451,7 +2475,7 @@
+
+ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+     return switch (err) {
+-        error.ErgoBackendFailed => "Ergo backend failed, restart all ranks and inspect the first failure",
++        error.ErgoBackendFailed, error.ErgoFateDead, error.ErgoRoceFailed, error.ErgoNcclAborted => "Ergo backend failed, restart all ranks and inspect the first failure",
+         error.PromptTooLong => "the prompt and its reply exceed this server's context window: shorten it or lower max_tokens",
+         error.NoFreeSlot => "every stream slot is busy: retry once another request ends",
+         error.ErgoRequiresTp4 => "Ergo-1.1T-EXL3 serves at --tp 4 only (spark1 through spark4)",
+--- /dev/null
++++ b/zig/src/families/ergo/tp_guard.zig
+@@ -0,0 +1,23 @@
++//! Read only the transport's published fault flags. No GPU/collective calls,
++//! locks, diagnostics or clocks on the HTTP or result publication paths.
++pub const Fault = error{ ErgoFateDead, ErgoRoceFailed, ErgoNcclAborted };
++
++pub inline fn check(session: anytype) Fault!void {
++    const s = session orelse return;
++    // closing also occurs on normal shutdown. The abort hook may lag dead.
++    if (s.fate) |*f| if (f.dead.load(.acquire)) return error.ErgoFateDead;
++    if (s.roce_multi) |rm| if (rm.failed()) return error.ErgoRoceFailed;
++    if (s.nccl.aborted.load(.acquire)) return error.ErgoNcclAborted;
++}
++
++pub inline fn healthy(session: anytype) bool {
++    check(session) catch return false;
++    return true;
++}
++
++/// Replace an existing wait. A successful CUDA wait alone cannot validate
++/// remote results: kernels may have exited early after an abort or timeout.
++pub inline fn synchronize(stream: anytype, session: anytype) !void {
++    try stream.synchronize();
++    try check(session);
++}
+--- /dev/null
++++ b/zig/src/families/ergo/tp_guard_test.zig
+@@ -0,0 +1,77 @@
++const std = @import("std");
++const t = std.testing;
++const guard = @import("tp_guard.zig");
++
++const Flag = std.atomic.Value(bool);
++const Roce = struct {
++    aborted: Flag = .init(false),
++    proxy: Flag = .init(false),
++    device: Flag = .init(false),
++
++    pub fn failed(r: *const Roce) bool {
++        return r.aborted.load(.acquire) or r.proxy.load(.acquire) or r.device.load(.acquire);
++    }
++
++    pub fn check(_: *Roce) !void {
++        @compileError("diagnostic reads non-atomic state");
++    }
++};
++pub const Session = struct {
++    plan: struct {
++        input: ?[]const i64 = null,
++        reads: usize = 0,
++        pub fn recv(p: *@This(), out: []i64) error{ PeerClosed, TooLarge }![]i64 {
++            p.reads += 1;
++            const msg = p.input orelse return error.PeerClosed;
++            if (msg.len > out.len) return error.TooLarge;
++            p.input = null;
++            @memcpy(out[0..msg.len], msg);
++            return out[0..msg.len];
++        }
++    } = .{},
++    fate: ?struct { dead: Flag = .init(false), closing: Flag = .init(false) } = .{},
++    roce_multi: ?*Roce = null,
++    nccl: struct { aborted: Flag = .init(false) } = .{},
++};
++
++test "clean shutdown, NCCL-only fallback, fail-fast disabled and no session" {
++    const none: ?*Session = null;
++    try guard.check(none);
++    var s = Session{};
++    const session: ?*Session = &s;
++    s.fate.?.closing.store(true, .release);
++    try guard.check(session);
++    try t.expect(guard.healthy(session));
++    s.fate = null;
++    try guard.check(session);
++    s.nccl.aborted.store(true, .release);
++    try t.expectError(error.ErgoNcclAborted, guard.check(session));
++    try t.expect(!guard.healthy(session));
++}
++
++test "a failed rank wins before its abort hook runs, and read-only checks never clear faults" {
++    var rm = Roce{};
++    var s = Session{ .roce_multi = &rm };
++    const session: ?*const Session = &s;
++    try guard.check(session);
++    s.fate.?.dead.store(true, .release);
++    try t.expectError(error.ErgoFateDead, guard.check(session));
++    s.nccl.aborted.store(true, .release);
++    rm.proxy.store(true, .release);
++    try t.expect(!guard.healthy(session));
++    try t.expectError(error.ErgoFateDead, guard.check(session));
++    try t.expect(s.fate.?.dead.load(.acquire) and s.nccl.aborted.load(.acquire) and rm.proxy.load(.acquire));
++}
++
++test "RoCE transport, proxy and device failure all reject publishing a result" {
++    var rm = Roce{};
++    var s = Session{ .roce_multi = &rm, .fate = null };
++    const session: ?*Session = &s;
++    for ([_]*Flag{ &rm.aborted, &rm.proxy, &rm.device }) |flag| {
++        try t.expect(guard.healthy(session));
++        flag.store(true, .release);
++        try t.expectError(error.ErgoRoceFailed, guard.check(session));
++        try t.expect(!guard.healthy(session));
++        flag.store(false, .release);
++    }
++}

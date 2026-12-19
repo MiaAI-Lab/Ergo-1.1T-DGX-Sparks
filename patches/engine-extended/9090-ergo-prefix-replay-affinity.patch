@@ -1,0 +1,105 @@
+--- a/zig/src/families/ergo/slot_prefix.zig
++++ b/zig/src/families/ergo/slot_prefix.zig
+@@ -4,6 +4,7 @@
+ const Allocator = std.mem.Allocator;
+
+ pub const Progress = struct {
++    mixed_body: bool = false, // prompt body inherited from a different prefill
+     serial: u64 = 0,
+     confirmed: usize = 0,
+     highest: usize = 0, // exclusive, target rows across reuses
+@@ -35,12 +36,21 @@
+ const Entry = struct {
+     ids: []u32 = &.{},
+     prompt_len: usize = 0,
++    mixed_body: bool = false,
+     tail: Tail = .standard,
+     highest: usize = 0,
+     draft_highest: usize = 0,
+     serial: u64 = 0,
+     stamp: u64 = 0,
+
++    // Both candidates already proved the first P-1 IDs. An extra
++    // generated row or a differently tiled prefill is not the same body.
++    fn affinity(e: *const Entry, ids: []const u32) u2 {
++        if (e.mixed_body or e.prompt_len != ids.len) return 0;
++        const last = ids.len - 1;
++        return if (e.ids[last] == ids[last]) 2 else 1;
++    }
++
+     fn clear(entry: *Entry, a: Allocator) void {
+         if (entry.ids.len != 0) {
+             std.crypto.secureZero(u32, entry.ids);
+@@ -50,7 +60,7 @@
+     }
+ };
+
+-pub const Hit = struct { slot: u32, at: usize = 0, highest: usize = 0, draft_highest: usize = 0, restore_end: usize = 0, serial: u64 = 0, miss: enum { empty, mismatch, ring, excluded } = .empty };
++pub const Hit = struct { slot: u32, at: usize = 0, mixed_body: bool = false, highest: usize = 0, draft_highest: usize = 0, restore_end: usize = 0, serial: u64 = 0, miss: enum { empty, mismatch, ring, excluded } = .empty };
+
+ pub fn eligible(s: anytype) bool {
+     return !s.scoped and s.key.len == 0 and s.cache_salt == null and
+@@ -192,6 +202,16 @@
+         return eligible(s) and (tail == .plain_split or n >= c.whole_below);
+     }
+
++    fn prefer(c: *const Cache, ids: []const u32, h: Hit, best: Hit) bool {
++        if (h.at != best.at) return h.at > best.at;
++        const entry = &c.entries[h.slot];
++        const incumbent = &c.entries[best.slot];
++        if (h.at == 0) return entry.stamp < incumbent.stamp;
++        if ((h.serial == 0) != (best.serial == 0)) return h.serial == 0;
++        if (h.at + 1 != ids.len or !c.alignTail(ids.len)) return false;
++        return entry.affinity(ids) > incumbent.affinity(ids);
++    }
++
+     // No mutation or accounting until the dispatcher actually takes a slot.
+     pub fn pick(c: *const Cache, free: u32, s: anytype, ids: []const u32) Hit {
+         var best = Hit{ .slot = @ctz(free) };
+@@ -209,8 +229,13 @@
+             // hide a safe one in another slot. Hints use this same lookup.
+             const compatible = c.draft_ring == 0 or entry.tail == tail;
+             const h = if (reuse and compatible) c.candidate(slot, ids, &blocked) else Hit{ .slot = slot };
+-            const better_tie = if (h.at == 0) entry.stamp < c.entries[best.slot].stamp else h.serial == 0 and best.serial != 0;
+-            if (h.at > best.at or (h.at == best.at and better_tie)) best = h;
++            if (c.prefer(ids, h, best)) best = h;
++        }
++        // Only replaying exactly the aligned final row preserves provenance.
++        // Keep mixed bodies eligible for reuse, never promote one on a replay.
++        if (best.at != 0) {
++            const origin = &c.entries[best.slot];
++            best.mixed_body = origin.mixed_body or origin.prompt_len != ids.len or best.at + 1 != ids.len;
+         }
+         best.miss = if (!reuse) .excluded else if (blocked) .ring else if (occupied) .mismatch else .empty;
+         return best;
+@@ -233,9 +258,10 @@
+             return;
+         };
+         const stamp = e.stamp;
++        const mixed_body = e.mixed_body;
+         const tail = e.tail;
+         e.clear(a);
+-        e.* = .{ .ids = old, .prompt_len = old.len, .tail = tail, .highest = h.highest, .draft_highest = h.draft_highest, .stamp = stamp };
++        e.* = .{ .ids = old, .prompt_len = old.len, .mixed_body = mixed_body, .tail = tail, .highest = h.highest, .draft_highest = h.draft_highest, .stamp = stamp };
+     }
+
+     pub fn commit(c: *Cache, a: Allocator, h: Hit, n: usize, restored: bool) Hit {
+@@ -281,6 +307,6 @@
+             return;
+         };
+         c.tick += 1;
+-        c.entries[slot] = .{ .ids = ids, .prompt_len = filled, .tail = tail, .highest = p.highest, .draft_highest = p.draft_highest, .stamp = c.tick, .serial = p.serial };
++        c.entries[slot] = .{ .ids = ids, .prompt_len = filled, .mixed_body = p.mixed_body, .tail = tail, .highest = p.highest, .draft_highest = p.draft_highest, .stamp = c.tick, .serial = p.serial };
+     }
+ };
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -988,7 +988,7 @@
+             l.publishPrefix();
+             s.cached = @intCast(hit.at);
+             s.fill_at.store(s.cached, .monotonic);
+-            gop.value_ptr.* = .{ .slot = hit.slot, .filled = hit.at, .progress = .{ .highest = hit.highest, .draft_highest = hit.draft_highest } };
++            gop.value_ptr.* = .{ .slot = hit.slot, .filled = hit.at, .progress = .{ .mixed_body = hit.mixed_body, .highest = hit.highest, .draft_highest = hit.draft_highest } };
+         }
+         gop.value_ptr.nheld = 0;
+         return gop.value_ptr;

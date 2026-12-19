@@ -1,0 +1,32 @@
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -877,22 +877,22 @@
+     }
+ }
+
+-#define ERGO_EXL3_PROMPT_PAIR(K2_)                                                                                            \
+-    extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_up_k##K2_(const half* __restrict__ Xu,              \
++#define ERGO_EXL3_PROMPT_PAIR(K2_, UP_KERNEL_, DOWN_KERNEL_)                                                                  \
++    extern "C" __global__ void __launch_bounds__(256, 2) UP_KERNEL_(const half* __restrict__ Xu,                              \
+             const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,                   \
+             const int* __restrict__ members, const half* __restrict__ svh_u, const half* __restrict__ suh_d,                  \
+             half* __restrict__ xd, int K, int N, int xdiv) {                                                                  \
+         ergo_prompt_up<K2_>(Xu, Tu, items, counts, members, svh_u, suh_d, xd, K, N, xdiv);                                    \
+     }                                                                                                                         \
+-    extern "C" __global__ void __launch_bounds__(256, 2) ergo_exl3_prompt_down_k##K2_##_bf16(const half* __restrict__ Xd,     \
++    extern "C" __global__ void __launch_bounds__(256, 2) DOWN_KERNEL_(const half* __restrict__ Xd,                            \
+             const uint64_t* __restrict__ Td, const int* __restrict__ items, const int* __restrict__ counts,                   \
+             const int* __restrict__ members, const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D) {   \
+         ergo_prompt_down_bf16<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D);                                           \
+     }
+-ERGO_EXL3_PROMPT_PAIR(4)
+-ERGO_EXL3_PROMPT_PAIR(5)
+-ERGO_EXL3_PROMPT_PAIR(6)
+-ERGO_EXL3_PROMPT_PAIR(8)
++ERGO_EXL3_PROMPT_PAIR(4, ergo_exl3_prompt_up_k4, ergo_exl3_prompt_down_k4_bf16)
++ERGO_EXL3_PROMPT_PAIR(5, ergo_exl3_prompt_up_k5, ergo_exl3_prompt_down_k5_bf16)
++ERGO_EXL3_PROMPT_PAIR(6, ergo_exl3_prompt_up_k6, ergo_exl3_prompt_down_k6_bf16)
++ERGO_EXL3_PROMPT_PAIR(8, ergo_exl3_prompt_up_k8, ergo_exl3_prompt_down_k8_bf16)
+ #undef ERGO_EXL3_PROMPT_PAIR
+
+ // Compact 1-block heavy-first merger for BM=128 FP8 ex_up: pairs adjacent same-expert 64-tiles into <=128-member tiles

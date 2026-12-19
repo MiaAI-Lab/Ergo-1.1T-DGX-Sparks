@@ -1,0 +1,111 @@
+--- a/zig/kernels/cuda/ergo/attention.cu
++++ b/zig/kernels/cuda/ergo/attention.cu
+@@ -42,7 +42,7 @@
+     return make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
+ }
+
+-// In FP8-QK + half-PV prefill only, compensate the weight lift on
++// For E4M3 KV + half-PV, compensate the probability lift on
+ // the other MMA operand. 0x0400 is half 2^-14. Even min E4M3
+ // (2^-9) becomes an exact 2^-23. No FTZ, no gain on the accumulator.
+ __device__ __forceinline__ uint2 ergo_pv_widen(uint32_t w) {
+@@ -505,8 +505,8 @@
+                     *reinterpret_cast<uint4*>(&Ks[kk][swz8(kk, c * 2 + 1)]) = make_uint4(w2.x, w2.y, w3.x, w3.y);
+
+                     const uint4 v16 = ld_cs_u4(vc + h_idx * D + c * 16);
+-                    const uint2 vw0 = widen4_f16(v16.x), vw1 = widen4_f16(v16.y);
+-                    const uint2 vw2 = widen4_f16(v16.z), vw3 = widen4_f16(v16.w);
++                    const uint2 vw0 = ergo_pv_widen(v16.x), vw1 = ergo_pv_widen(v16.y);
++                    const uint2 vw2 = ergo_pv_widen(v16.z), vw3 = ergo_pv_widen(v16.w);
+                     *reinterpret_cast<uint4*>(&Vs[kk][swz8(kk, c * 2)])     = make_uint4(vw0.x, vw0.y, vw1.x, vw1.y);
+                     *reinterpret_cast<uint4*>(&Vs[kk][swz8(kk, c * 2 + 1)]) = make_uint4(vw2.x, vw2.y, vw3.x, vw3.y);
+                 } else {
+@@ -528,6 +528,10 @@
+         for (int off = 16; off > 0; off >>= 1) vm = fmaxf(vm, __shfl_xor_sync(0xffffffffu, vm, off));
+         const float tv = (vm > 1e-30f) ? vm : 1.0f;
+         const float inv_tv = 1.0f / tv;
++        // Keep small visible probabilities representable through half P@V.
++        // P <= 1 and Vsc <= tv. Only E4M3 values are widened with the
++        // reciprocal gain. The online accumulator stays in its original units.
++        const float pv_inv = KV5 ? inv_tv : (inv_tv * 0x1p14f);
+
+         // Q @ K^T: warp w computes 8 keys [8*w .. 8*w+7] for all 8 GQA heads via ldmatrix.x2.
+         {
+@@ -559,8 +563,8 @@
+             const float a = (mx == -INFINITY) ? 0.0f : ((mx == nm) ? 1.0f : exp2f(mx - nm));
+             const float p0 = (s0 == -INFINITY) ? 0.0f : exp2f(s0 - nm);
+             const float p1 = (s1 == -INFINITY) ? 0.0f : exp2f(s1 - nm);
+-            P_sh[sm_h][u0] = __float2half_rn(p0 * Vsc[u0] * inv_tv);
+-            P_sh[sm_h][u1] = __float2half_rn(p1 * Vsc[u1] * inv_tv);
++            P_sh[sm_h][u0] = __float2half_rn(p0 * Vsc[u0] * pv_inv);
++            P_sh[sm_h][u1] = __float2half_rn(p1 * Vsc[u1] * pv_inv);
+             float ps = p0 + p1;
+ #pragma unroll
+             for (int off = 1; off < 16; off <<= 1) ps += __shfl_xor_sync(0xffffffffu, ps, off);
+@@ -758,7 +762,7 @@
+
+ // Block-Verify TensorCore FP8 GQA Split-K Decode Attention (D = 128, G = 8).
+ // Pipelined cp.async.cg double-buffered FP8 Kbuf[2] + mma16832_e4m3 + overlapped V load + interior/tv/rs!=1 fast paths.
+-// Exact FP16 P@V (0 precision loss on V/P!), 27.3 KiB SMEM on NW=5 -> 3 blk/SM, 0 B stack / 0 spills.
++// FP16 P@V with exact E4M3 widening and FP32 accumulation.
+ template <int NW, bool OUT_BF16 = false, bool KV5 = false>
+ __device__ __forceinline__ void ergo_attn_verify_fp8_tc_impl(
+     const __nv_bfloat16* __restrict__ q,   // [rows, n_heads, 128]
+@@ -1063,16 +1067,16 @@
+             {
+                 const int kk0 = tid >> 3, c0 = tid & 7;
+                 const uint4 v16 = *reinterpret_cast<const uint4*>(&Vfp8[kk0][c0 << 4]);
+-                const uint2 vw0 = widen4_f16(v16.x), vw1 = widen4_f16(v16.y);
+-                const uint2 vw2 = widen4_f16(v16.z), vw3 = widen4_f16(v16.w);
++                const uint2 vw0 = ergo_pv_widen(v16.x), vw1 = ergo_pv_widen(v16.y);
++                const uint2 vw2 = ergo_pv_widen(v16.z), vw3 = ergo_pv_widen(v16.w);
+                 *reinterpret_cast<uint4*>(&Vbuf[kk0][swz8(kk0, c0 * 2)])     = make_uint4(vw0.x, vw0.y, vw1.x, vw1.y);
+                 *reinterpret_cast<uint4*>(&Vbuf[kk0][swz8(kk0, c0 * 2 + 1)]) = make_uint4(vw2.x, vw2.y, vw3.x, vw3.y);
+             }
+             if (tid + 160 < 256) {
+                 const int idx1 = tid + 160, kk1 = idx1 >> 3, c1 = idx1 & 7;
+                 const uint4 v16 = *reinterpret_cast<const uint4*>(&Vfp8[kk1][c1 << 4]);
+-                const uint2 vw0 = widen4_f16(v16.x), vw1 = widen4_f16(v16.y);
+-                const uint2 vw2 = widen4_f16(v16.z), vw3 = widen4_f16(v16.w);
++                const uint2 vw0 = ergo_pv_widen(v16.x), vw1 = ergo_pv_widen(v16.y);
++                const uint2 vw2 = ergo_pv_widen(v16.z), vw3 = ergo_pv_widen(v16.w);
+                 *reinterpret_cast<uint4*>(&Vbuf[kk1][swz8(kk1, c1 * 2)])     = make_uint4(vw0.x, vw0.y, vw1.x, vw1.y);
+                 *reinterpret_cast<uint4*>(&Vbuf[kk1][swz8(kk1, c1 * 2 + 1)]) = make_uint4(vw2.x, vw2.y, vw3.x, vw3.y);
+             }
+@@ -1085,8 +1089,8 @@
+             const size_t h_idx0 = (slot_base + (size_t)(ok_v0 ? kvp0 : 0)) * n_kv_heads + (size_t)hk;
+             if (c0 == 0) Vsc[st][kk0] = ok_v0 ? __ldg(vs_f + h_idx0) : 0.0f;
+             const uint4 v16 = ok_v0 ? ld_cs_u4(vc + h_idx0 * D + c0 * 16) : make_uint4(0u, 0u, 0u, 0u);
+-            const uint2 vw0 = widen4_f16(v16.x), vw1 = widen4_f16(v16.y);
+-            const uint2 vw2 = widen4_f16(v16.z), vw3 = widen4_f16(v16.w);
++            const uint2 vw0 = ergo_pv_widen(v16.x), vw1 = ergo_pv_widen(v16.y);
++            const uint2 vw2 = ergo_pv_widen(v16.z), vw3 = ergo_pv_widen(v16.w);
+             *reinterpret_cast<uint4*>(&Vbuf[kk0][swz8(kk0, c0 * 2)])     = make_uint4(vw0.x, vw0.y, vw1.x, vw1.y);
+             *reinterpret_cast<uint4*>(&Vbuf[kk0][swz8(kk0, c0 * 2 + 1)]) = make_uint4(vw2.x, vw2.y, vw3.x, vw3.y);
+         }
+@@ -1185,6 +1189,10 @@
+             prev_tv1 = tv1;
+             const float m0_sub = (mx0 == -INFINITY) ? 0.0f : mx0;
+             const float m1_sub = (mx1 == -INFINITY) ? 0.0f : mx1;
++            // Compensate the exact V downscale only when packing FP8 KV
++            // weights. Keep masks, l0/l1, tile rescaling and Q5 unchanged.
++            const float pv_inv_tv0 = KV5 ? inv_tv0 : (inv_tv0 * 0x1p14f);
++            const float pv_inv_tv1 = KV5 ? inv_tv1 : (inv_tv1 * 0x1p14f);
+             // Pack pa[2][4] first to retire sc[4][4] (-8 regs -> 0 spills on b10!), then ldmatrix_x4_trans P@V!
+             uint32_t pa[2][4];
+ #pragma unroll
+@@ -1201,10 +1209,10 @@
+                     const float p11 = interior ? exp2f(sc[j][3] - m1_sub) : ((sc[j][3] == -INFINITY) ? 0.0f : exp2f(sc[j][3] - m1_sub));
+                     l0 += p00 + p01;
+                     l1 += p10 + p11;
+-                    const float w00 = (p00 > 0.0f) ? (p00 * (vs_a * inv_tv0)) : 0.0f;
+-                    const float w01 = (p01 > 0.0f) ? (p01 * (vs_b * inv_tv0)) : 0.0f;
+-                    const float w10 = (p10 > 0.0f) ? (p10 * (vs_a * inv_tv1)) : 0.0f;
+-                    const float w11 = (p11 > 0.0f) ? (p11 * (vs_b * inv_tv1)) : 0.0f;
++                    const float w00 = (p00 > 0.0f) ? (p00 * (vs_a * pv_inv_tv0)) : 0.0f;
++                    const float w01 = (p01 > 0.0f) ? (p01 * (vs_b * pv_inv_tv0)) : 0.0f;
++                    const float w10 = (p10 > 0.0f) ? (p10 * (vs_a * pv_inv_tv1)) : 0.0f;
++                    const float w11 = (p11 > 0.0f) ? (p11 * (vs_b * pv_inv_tv1)) : 0.0f;
+                     pa[s][2 * u + 0] = pack_f16(w00, w01);
+                     pa[s][2 * u + 1] = pack_f16(w10, w11);
+                 }

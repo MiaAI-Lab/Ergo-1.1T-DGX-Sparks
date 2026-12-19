@@ -1,0 +1,135 @@
+--- /dev/null
++++ b/zig/src/families/ergo/pipeline_policy.zig
+@@ -0,0 +1,31 @@
++//! A ping-pong layer leaves one residual and possibly one hidden-stripe
++//! projection for its successor. The ordinary pipeline cannot consume them.
++pub fn minRows(up: i32, override: usize) usize {
++    if (override != 0) return override;
++    return if (up == 5 or up == 6) 2048 else 1536;
++}
++
++/// Layer dimensions, chunk size and the prefill flags are fixed for a pass.
++/// Check the remaining layer-specific predicates once, before graph capture.
++pub fn canChain(layers: anytype, override: usize) bool {
++    var threshold: ?usize = null;
++    for (layers) |*layer| {
++        if (!layer.is_moe) {
++            if (threshold != null) return false;
++            continue;
++        }
++        const up = layer.experts.uniform_up_k2;
++        const down = layer.experts.uniform_dn_k2;
++        if (up < 4 or up > 6 or down < 5 or down > 6) return false;
++        if (!layer.wqkv.is_q8 or !layer.wo.is_q8 or
++            !layer.shared_up_t.is_q8 or !layer.shared_down_t.is_q8) return false;
++        const current = minRows(up, override);
++        if (threshold) |prior| if (prior != current) return false;
++        threshold = current;
++    }
++    return threshold != null;
++}
++
++pub inline fn handoff(selected: bool, pending: bool, down: bool) !void {
++    if ((pending and !selected) or (down and !pending)) return error.InconsistentErgoPipeline;
++}
+--- /dev/null
++++ b/zig/src/families/ergo/chain_test.zig
+@@ -0,0 +1,55 @@
++const t = @import("std").testing;
++const policy = @import("pipeline_policy.zig");
++
++const Mat = struct { is_q8: bool = true };
++const Experts = struct { uniform_up_k2: i32 = 5, uniform_dn_k2: i32 = 5 };
++const Layer = struct {
++    is_moe: bool = true,
++    wqkv: Mat = .{},
++    wo: Mat = .{},
++    shared_up_t: Mat = .{},
++    shared_down_t: Mat = .{},
++    experts: Experts = .{},
++};
++const dense = Layer{ .is_moe = false };
++const ok: Layer = .{};
++const bf = Mat{ .is_q8 = false };
++fn allow(layers: []const Layer, threshold: usize) bool {
++    return policy.canChain(layers, threshold);
++}
++
++test "no abandoned work when a later layer cannot consume the pending half" {
++    const bad: Layer = .{ .wqkv = bf };
++    try t.expect(!allow(&.{ dense, ok, bad }, 0));
++    try t.expect(!allow(&.{ dense, bad, ok }, 0));
++    try t.expect(!allow(&.{ dense, ok, dense }, 0));
++    try t.expect(!allow(&.{ ok, .{ .wo = bf } }, 0));
++    try t.expect(!allow(&.{ ok, .{ .shared_up_t = bf } }, 0));
++    try t.expect(!allow(&.{ ok, .{ .shared_down_t = bf } }, 0));
++    try t.expect(!allow(&.{ ok, .{ .experts = .{ .uniform_dn_k2 = 8 } } }, 0));
++    try t.expect(!allow(&.{ ok, .{ .experts = .{ .uniform_up_k2 = 8 } } }, 0));
++}
++test "different per-layer row thresholds cannot split a pipeline" {
++    const k4 = Layer{ .experts = .{ .uniform_up_k2 = 4 } };
++    const k6 = Layer{ .experts = .{ .uniform_up_k2 = 6, .uniform_dn_k2 = 6 } };
++    try t.expect(!allow(&.{ dense, k4, ok }, 0));
++    try t.expect(allow(&.{ dense, k4, ok }, 2048));
++    try t.expect(allow(&.{ dense, k6, ok, k6 }, 0));
++    try t.expect(allow(&.{ dense, dense, ok }, 0));
++    try t.expect(!allow(&.{dense}, 0));
++    try t.expect(!allow(&.{}, 0));
++    try t.expectEqual(@as(usize, 1536), policy.minRows(4, 0));
++    try t.expectEqual(@as(usize, 2048), policy.minRows(5, 0));
++    try t.expectEqual(@as(usize, 2048), policy.minRows(6, 0));
++    try t.expectEqual(@as(usize, 688), policy.minRows(4, 688));
++    try t.expectEqual(@as(usize, 688), policy.minRows(5, 688));
++}
++test "validate the pipeline state before consuming any pending data" {
++    try policy.handoff(true, true, true);
++    try policy.handoff(true, true, false);
++    try policy.handoff(false, false, false);
++    try t.expectError(error.InconsistentErgoPipeline, policy.handoff(false, true, true));
++    try t.expectError(error.InconsistentErgoPipeline, policy.handoff(false, true, false));
++    try t.expectError(error.InconsistentErgoPipeline, policy.handoff(true, false, true));
++    try t.expectError(error.InconsistentErgoPipeline, policy.handoff(false, false, true));
++}
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -15,6 +15,7 @@
+ const init_guard = @import("init_guard.zig");
+ const attention_groups = @import("attention_groups.zig");
+ const load_ = @import("load.zig");
++const pipeline = @import("pipeline_policy.zig");
+ pub const dspark = @import("dspark.zig");
+ const Weights = load_.Weights;
+ const DenseMat = load_.DenseMat;
+@@ -752,6 +753,7 @@
+         m.defer_sh_dn = envUsizeDefault("TF_ERGO_DEFER_SH_DN", 2);
+         m.tp4_split_qkv = envBoolDefault("TF_ERGO_TP4_SPLIT_QKV", true);
+         m.tp4_pp_min_rows = envUsizeDefault("TF_ERGO_TP4_PP_MIN_ROWS", 0);
++        m.tp4_pingpong = m.tp4_pingpong and pipeline.canChain(w.layers, m.tp4_pp_min_rows);
+         m.tp4_rowq_ffn = envBoolDefault("TF_ERGO_TP4_ROWQ_FFN", true);
+         if (m.kv5) {
+             m.prefill_fp8_pv = false;
+@@ -2883,7 +2885,7 @@
+             //   Auto-gated to rows > 1536 (smaller prompts use Unsplit Dyn to read 1.25 GiB EXL3 weights once instead of twice).
+             //   Direct quarter-transposed ex_dn (TP4_QUARTER) + zero-copy in-place ncclReduceScatter on m.b.ey[4, m0/m1, 2, H].
+             //   Split-Attn/Split-wo (MB0a/MB0b, MB1a/MB1b) hides ALL AR(wo) stalls; AR(sh) queued right after Sh(MB0b/MB1b) before MoE!
+-            const pp_min_rows: usize = if (m.tp4_pp_min_rows > 0) m.tp4_pp_min_rows else (if ((L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6)) @as(usize, 2048) else @as(usize, 1536));
++            const pp_min_rows = pipeline.minRows(L.experts.uniform_up_k2, m.tp4_pp_min_rows);
+             const use_tp4_pingpong = can_mb_pipe and rows > pp_min_rows and m1 > 0 and v.moe_tp4 and !m.tp4_prefill_roce_rs and m.tp4_pingpong and
+                 L.is_moe and (L.experts.uniform_up_k2 == 4 or L.experts.uniform_up_k2 == 5 or L.experts.uniform_up_k2 == 6) and (L.experts.uniform_dn_k2 == 5 or L.experts.uniform_dn_k2 == 6) and
+                 m.prefill_fp8_exl3 and m.prefill_fused_s8 and
+@@ -2894,6 +2896,7 @@
+                 m.canPrefillW8A8(L.shared_up_t, m1, v.shared_inter, H, 48 * 1024 * 1024) and
+                 m.canW8A8Fused(L.shared_down_t, m0, H, v.shared_inter) and
+                 m.canW8A8Fused(L.shared_down_t, m1, H, v.shared_inter);
++            try pipeline.handoff(use_tp4_pingpong, prev_tp4_mb1_pending, prev_hs_dn1_pending);
+             if (use_tp4_pingpong) {
+                 const pslot = prefill_slot.?;
+                 const win: usize = if (L.is_local) cfg.local_window else 0;
+@@ -4938,5 +4941,7 @@
+                 const w8a8_qkv = m.canPrefillW8A8(L.wqkv, m0, qkv_dim, H, 48 * 1024 * 1024) and
+                     m.canPrefillW8A8(L.wqkv, m1, qkv_dim, H, 48 * 1024 * 1024);
+                 const w8a8_wo = m.canW8A8Fused(L.wo, m0, H, local_q) and m.canW8A8Fused(L.wo, m1, H, local_q);
++                if (!w8a8_qkv and (mb0_is_s8 or (prev_mb1_pending and prev_mb1_want_s8)))
++                    return error.InconsistentErgoPipeline;
+                 const w_qkv = if (w8a8_qkv) @as(u64, 0) else try m.prepareDense(s, L.wqkv, w_deq_slot0, qkv_dim, H);
+                 const w_o = if (w8a8_wo) @as(u64, 0) else try m.prepareDense(s, L.wo, w_deq_slot1, H, local_q);

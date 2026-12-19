@@ -1,0 +1,944 @@
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -175,6 +175,7 @@
+     prefill_min_chunk: u32 = 256,
+     /// The engine keeps prompt states between requests, so ``prefilled`` counts the tokens it restored.
+     prompt_cache: bool = false,
++    idle_prefix: bool = false, // physical slots, no portable prompt snapshots
+     /// Requests may carry cache_salt: its prompt cache goes by Request.cacheKey() (the lane host's), apart per salt.
+     cache_salt: bool = false,
+     /// Startup cache budget and the smallest state admitted by the family's existing keep plan.
+--- a/zig/src/core/engine_capabilities.zig
++++ b/zig/src/core/engine_capabilities.zig
+@@ -15,6 +15,7 @@
+     penalties,
+     prompt_logprobs,
+     prompt_cache,
++    idle_prefix,
+     cache_salt,
+     warm_turns,
+     plain_only,
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -36,6 +36,7 @@
+     gpa: Allocator,
+     io: std.Io,
+     core: *lanes.Engine,
++    idle_flush: ?lanes.backend.Backend.IdleFlush = null,
+     info_: Info,
+     min_match: i64 = 4,
+     proposers: ?Proposers = null, // a family's own copy proposer (null: lanes.SuffixLookup at `min_match`)
+--- a/zig/src/core/lane_host_flush_test.zig
++++ b/zig/src/core/lane_host_flush_test.zig
+@@ -107,6 +107,12 @@
+     store: pc.Store = undefined,
+     host: LaneHost = undefined,
+     gate: Gate = .{},
++    idle: bool = false,
++
++    fn idleFlush(_: *anyopaque, retain: u32, dropped: *u32, bytes: *u64) void {
++        dropped.* = 2 -| retain;
++        bytes.* = dropped.* * 128;
++    }
+
+     fn start(r: *Rig, cached: bool) !void {
+         r.target.prefill_hook = Gate.chunk;
+@@ -116,6 +122,7 @@
+         r.store = pc.Store.init(gpa, family, .{ .min_gap = 4, .min_prompt = 0 }, 1 << 20);
+         r.host = LaneHost.init(gpa, io, &r.core, .{ .lanes = 2 });
+         if (cached) r.host.cache = &r.store;
++        if (r.idle) r.host.idle_flush = .{ .ctx = r, .run = idleFlush };
+         try r.host.start();
+     }
+     fn deinit(r: *Rig) void {
+@@ -433,3 +440,17 @@
+     defer first.tokens.deinit(gpa);
+     try std.testing.expectEqual(@as(?u32, 0), first.cached);
+ }
++
++test "prompt cache flush: private idle slots without a snapshot store" {
++    var r = try rig();
++    r.idle = true;
++    try r.start(false);
++    defer r.deinit();
++    const e = r.engine();
++    var ask: api.ImprintAsk = .{ .op = .flush, .retain = 1 };
++    try std.testing.expect(e.imprintAsk(&ask));
++    try std.testing.expect(ask.wait(io, 5000));
++    try std.testing.expectEqual(1, ask.dropped);
++    try std.testing.expectEqual(128, ask.ram_freed);
++    try std.testing.expect(!ask.disk);
++}
+--- a/zig/src/core/lane_host_rows.zig
++++ b/zig/src/core/lane_host_rows.zig
+@@ -28,7 +28,7 @@
+     const h: *LaneHost = @ptrCast(@alignCast(ctx));
+     h.lock();
+     defer h.unlock();
+-    if (h.closing.load(.acquire) or (a.op == .flush and h.cache == null) or !h.disk.push(h.gpa, a)) return false; // no store: 501
++    if (h.closing.load(.acquire) or (a.op == .flush and h.cache == null and h.idle_flush == null) or !h.disk.push(h.gpa, a)) return false; // no store: 501
+     h.wake.signal(h.io);
+     return true;
+ }
+@@ -46,7 +46,17 @@
+     defer h.gpa.free(list);
+     defer flushes.deinit(h.gpa);
+     for (list) |a| if (a.op.handover()) @import("handover_engine.zig").answer(h, a) else a.answer(h.cache, .{ .spans = h.decoded_rows }); // keyed as its lookups are
+-    for (flushes.items) |a| a.answer(h.cache, .{});
++    for (flushes.items) |a| {
++        if (h.cache == null) {
++            if (h.idle_flush) |f| {
++                if (a.claim.cmpxchgStrong(.queued, .taken, .acq_rel, .acquire) != null) continue;
++                f.run(f.ctx, a.retain, &a.dropped, &a.ram_freed);
++                a.done.store(true, .release);
++                continue;
++            }
++        }
++        a.answer(h.cache, .{});
++    }
+     if (flushes.items.len > 0) published(h);
+ }
+
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -84,6 +84,11 @@
+ pub const RoundObserver = struct { ptr: *anyopaque, done: *const fn (*anyopaque, []const []const u32) void };
+
+ pub const Backend = struct {
++    pub const IdleFlush = struct {
++        ctx: *anyopaque,
++        run: *const fn (*anyopaque, u32, *u32, *u64) void,
++    };
++    idle_flush: ?IdleFlush = null,
+     proposal_head: ?*const @import("proposal_head.zig").Service = null,
+     round_observer: ?RoundObserver = null,
+     first_before_draft: bool = false,
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -217,6 +217,7 @@
+     part_bf16: u64 = 0, // [MAX_STREAMS * DRAFT_BLOCK, H] BF16
+     recv_bf16: u64 = 0, // [world, MAX_STREAMS * DRAFT_BLOCK, H] BF16
+     base_logits: u64 = 0, // [MAX_STREAMS * DRAFTS, local_V] F32/BF16
++    tree_scratch: u64 = 0,
+     q_logits: u64 = 0, // [slots * DRAFTS, local_V] BF16 persistent per-slot draft logits for lossless rejection sampling
+     q_meta: u64 = 0, // [slots * DRAFTS] DraftQMeta (16 B each)
+     rej_part: u64 = 0, // [max_s * MARKOV_PARTS * 6] F32
+@@ -231,6 +232,7 @@
+     h_stage: ?*anyopaque = null, // pinned host staging buffer (3-slot ring in 4096 B, eliminates follower syncs!)
+     h_stage_idx: u8 = 0,
+     last_stage_idx: u8 = 0,
++    last_tree_valid: bool = false,
+     fallback_stage: DraftStage = undefined,
+
+     graphs: [MAX_STREAMS + 1][NUM_ATTN_BUCKETS][K_BUCKETS][2]?cuda.graph.Exec = @splat(@splat(@splat(@splat(null)))),
+@@ -390,7 +392,8 @@
+
+         const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+         for (sf.names.keys()) |name| {
+-            const bytes = (sf.get(name) orelse continue).bytes;
++            const tensor = sf.get(name) orelse continue;
++            const bytes = tensor.bytes;
+             if (std.mem.eql(u8, name, "fc.weight")) {
+                 const row_bytes = NUM_TAPS * H * 2;
+                 const off = rank * local_H * row_bytes;
+@@ -445,7 +448,8 @@
+                 }
+             } else if (std.mem.eql(u8, name, "confidence_head.proj.weight")) {
+                 const n_el = H + MARKOV_RANK;
+-                if (bytes.len == n_el * 2) {
++                if (tensor.dtype != .bf16 or bytes.len != n_el * 2) return error.BadConfidenceHead;
++                {
+                     const f32_buf = try gpa.alloc(f32, n_el);
+                     defer gpa.free(f32_buf);
+                     const bf_src = std.mem.bytesAsSlice(u16, bytes);
+@@ -455,6 +459,7 @@
+                     dr.conf_w = try dr.arena.upload(std.mem.sliceAsBytes(f32_buf));
+                 }
+             } else if (std.mem.eql(u8, name, "confidence_head.proj.bias")) {
++                if (tensor.numel() != 1 or (tensor.dtype != .bf16 and tensor.dtype != .f32)) return error.BadConfidenceHead;
+                 if (bytes.len == 2) {
+                     const b: u16 = std.mem.readInt(u16, bytes[0..2], .little);
+                     dr.conf_bias = @bitCast(@as(u32, b) << 16);
+@@ -552,7 +557,9 @@
+             return error.MissingDsparkWeights;
+         }
+         for (dr.layers) |L| {
+-            if (L.wqkv.ptr == 0 or L.o.ptr == 0 or L.wgateup.ptr == 0 or L.down.ptr == 0) {
++            if (L.in_norm == 0 or L.post_norm == 0 or L.q_norm == 0 or L.k_norm == 0 or
++                L.wqkv.ptr == 0 or L.o.ptr == 0 or L.wgateup.ptr == 0 or L.down.ptr == 0)
++            {
+                 return error.MissingDsparkWeights;
+             }
+         }
+@@ -616,8 +623,10 @@
+         dr.recv_bf16 = try dr.arena.alloc(world * max_draft_rows * H * 2);
+         const base_logits_elem: usize = if (dr.markov_w2.is_q8) 2 else 4;
+         dr.base_logits = try dr.arena.alloc(max_s * DRAFTS * v.local_vocab * base_logits_elem);
+-        dr.q_logits = try dr.arena.alloc(max_s * DRAFTS * v.local_vocab * 2);
+-        dr.q_meta = try dr.arena.zeros(max_s * DRAFTS * 16);
++        // Tree temporaries must never clobber a live slot's rejection distribution.
++        dr.tree_scratch = try dr.arena.alloc(64 << 10);
++        dr.q_logits = try dr.arena.alloc(m.slots * DRAFTS * v.local_vocab * 2);
++        dr.q_meta = try dr.arena.zeros(m.slots * DRAFTS * 16);
+         dr.rej_part = try dr.arena.alloc(max_s * MARKOV_PARTS * 6 * 4);
+         dr.rej_local = try dr.arena.alloc(max_s * 8 * 4);
+         dr.rej_all = try dr.arena.alloc(world * max_s * 8 * 4);
+@@ -1163,16 +1172,16 @@
+         try m.runDense(s, dr.h_bf16, lm_head, dr.base_logits, n, v.local_vocab, H, if (dr.markov_w2.is_q8) .bf16 else .f32);
+
+         // 4. Exact Vanilla Markov sequential walk over k = 0..K-1
+-        //    R25: Exact top-3 (k=0) + top-2 (k=1,2) + online softmax (mq,zq) + fused RoCE top3_rp + single-pass dual-branch k=2 (X1BC & AXB), 0 B extra VRAM!
++        //    R25: Exact top-3 (k=0) + top-2 (k=1,2) + online softmax (mq,zq) + fused RoCE top3_rp + single-pass dual-branch k=2 (X1BC & AXB).
+         const use_top3_path = (rej_mode == 0) and dr.markov_w2.is_q8;
+-        const part_top3_buf: u64 = dr.q_logits;
+-        const part_best2_buf: u64 = dr.q_logits + 16384;
+-        const alts_buf: u64 = dr.q_logits + 32768;
+-        const prev_x1_buf: u64 = dr.q_logits + 33408;
+-        const prev_ax_buf: u64 = dr.q_logits + 33472;
+-        const out_x1b_buf: u64 = dr.q_logits + 33536;
+-        const out_k2_sib_buf: u64 = dr.q_logits + 33600;
+-        const out_sib_conf_buf: u64 = dr.q_logits + 33728;
++        const part_top3_buf: u64 = dr.tree_scratch;
++        const part_best2_buf: u64 = dr.tree_scratch + 16384;
++        const alts_buf: u64 = dr.tree_scratch + 32768;
++        const prev_x1_buf: u64 = dr.tree_scratch + 33408;
++        const prev_ax_buf: u64 = dr.tree_scratch + 33472;
++        const out_x1b_buf: u64 = dr.tree_scratch + 33536;
++        const out_k2_sib_buf: u64 = dr.tree_scratch + 33600;
++        const out_sib_conf_buf: u64 = dr.tree_scratch + 33728;
+         const row_stats_buf: u64 = if (use_top3_path) (dr.part_bf16 + 4096) else dr.part_bf16;
+         if (use_top3_path) {
+             var rma: Args = .{};
+@@ -1290,8 +1299,8 @@
+                             try cuda.launch.launch(dr.f_markov_top3_pick, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+                         }
+                         const Ssib = n_sib * S;
+-                        const loc2_buf: u64 = dr.q_logits + 34048;
+-                        const all2_buf: u64 = dr.q_logits + 34304;
++                        const loc2_buf: u64 = dr.tree_scratch + 34048;
++                        const all2_buf: u64 = dr.tree_scratch + 34304;
+                         {
+                             var a: Args = .{};
+                             a.add(part_best2_buf);
+@@ -1601,7 +1610,7 @@
+         axb_conf: f32 = 0.5,
+     };
+
+-    // R46: Contiguous 1,056-byte mirror of dr.q_logits + 32768..33824 (coalesces 4 tree-meta D2Hs -> 1, 0 B extra VRAM!)
++    // R46: Contiguous 1,056-byte mirror of dr.tree_scratch + 32768..33824 (coalesces 4 tree-meta D2Hs -> 1, 0 B extra VRAM!)
+     const TREE_BLOB_OFF: usize = 32768;
+     const TREE_BLOB_BYTES: usize = 1056; // alts[+0..576], x1b[+768..800], k2_sib[+832..896], sib_conf[+960..1056]
+
+@@ -1618,6 +1627,7 @@
+     };
+
+     pub fn draftAsync(dr: *Drafter, s: Stream, tokens: []const i64, pos0: []const u32, slots: []const u32, smeta: ?[]const SampleMeta, block_k: usize, want_out: bool, want_conf: bool) !usize {
++        dr.last_tree_valid = false;
+         const S = tokens.len;
+         if (S == 0 or S > MAX_STREAMS) return error.TooManyStreams;
+         const K: usize = if (dr.is_causal) quantizeK(block_k) else DRAFT_BLOCK;
+@@ -1694,7 +1704,8 @@
+             try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_tok, dr.out_drafts, S * K * 4, s.handle), "dspark out");
+             if (rm == 0 and dr.markov_w2.is_q8) {
+                 const blob_len: usize = if (dr.has_conf) TREE_BLOB_BYTES else if (S <= 4 and K >= 3) (832 + 2 * S * 4) else (768 + S * 4);
+-                try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_tree_blob, dr.q_logits + TREE_BLOB_OFF, blob_len, s.handle), "dspark tree_blob");
++                try dr.d.check(dr.d.api.cuMemcpyDtoHAsync_v2(&st.out_tree_blob, dr.tree_scratch + TREE_BLOB_OFF, blob_len, s.handle), "dspark tree_blob");
++                dr.last_tree_valid = true;
+             }
+         }
+         if (want_conf and dr.has_conf) {
+@@ -1719,6 +1730,11 @@
+             } else {
+                 @memset(out_conf[0 .. S * K], 0.5);
+             }
++        }
++        if (!dr.last_tree_valid) {
++            if (out_alts) |oa| @memset(oa[0 .. S * 3], .{});
++            if (out_sib) |os| @memset(os[0..S], .{});
++            return;
+         }
+         if (out_alts) |oa| {
+             const alts_ptr: [*]const AltStep = @ptrCast(@alignCast(&st.out_tree_blob[0]));
+--- a/zig/src/families/ergo/engine.zig
++++ b/zig/src/families/ergo/engine.zig
+@@ -39,6 +39,7 @@
+     gpa: std.mem.Allocator,
+     d: *const cuda.Driver,
+     w: load_.Weights,
++    context: usize,
+     model: fwd.Model,
+     dr: ?*dspark.Drafter = null,
+     session: ?*tp.Session = null,
+@@ -58,6 +59,7 @@
+             .gpa = gpa,
+             .d = d,
+             .w = undefined,
++            .context = su.context,
+             .model = undefined,
+             .session = session,
+             .s = undefined,
+@@ -70,7 +72,11 @@
+         errdefer e.w.deinit();
+         const comm = if (session) |ss| ss.comm() else null;
+         const roce_multi = if (session) |ss| ss.roce_multi else null;
+-        e.model = try fwd.Model.init(gpa, d, &e.w, comm, roce_multi, su.context, su.slots);
++        // Leave space for speculation without reducing the public context budget.
++        if (su.context > std.math.maxInt(i32) - 128) return error.BadContext;
++        // Warmup uses positions 5000+j. Tree verification can be wider than a draft block.
++        const physical = std.mem.alignForward(usize, @max(su.context + dspark.BLOCK, su.context + fwd.MAX_DECODE_ROWS, 5000 + fwd.MAX_DECODE_ROWS), 64);
++        e.model = try fwd.Model.init(gpa, d, &e.w, comm, roce_multi, physical, su.slots);
+         errdefer e.model.deinit();
+
+         if (resolveDsparkDir(io)) |ddir| {
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -82,6 +82,8 @@
+     plans: std.AutoHashMapUnmanaged([3]u64, cuda.cublaslt.Linear) = .empty,
+     rank: usize,
+     diag: bool,
++    offset: ?usize = null,
++    layer: ?usize = null,
+     const ws_bytes: usize = 32 << 20;
+
+     fn init(gpa: std.mem.Allocator, arena: *load_.Arena, rank: usize) !Gemms {
+@@ -100,8 +102,8 @@
+     // TP ordering, without a synchronization, retry, or dump of device data.
+     fn failed(g: *const Gemms, stage: enum { cache, plan, execute }, rows: usize, n: usize, k: usize, input: cuda.cublaslt.DataType, out: cuda.cublaslt.DataType, cached: bool, err: anyerror) void {
+         if (!g.diag) return;
+-        std.log.err("[ergo-gemm] rank={d} stage={s} rows={d} n={d} k={d} in={s} out={s} plan_cached={} error={s}", .{
+-            g.rank, @tagName(stage), rows, n, k, @tagName(input), @tagName(out), cached, @errorName(err),
++        std.log.err("[ergo-gemm] rank={d} stage={s} rows={d} n={d} k={d} in={s} out={s} plan_cached={} error={s} prefill_offset={?d} layer={?d}", .{
++            g.rank, @tagName(stage), rows, n, k, @tagName(input), @tagName(out), cached, @errorName(err), g.offset, g.layer,
+         });
+     }
+
+@@ -575,8 +577,9 @@
+         m.arena = .{ .d = d, .gpa = gpa };
+         errdefer m.arena.deinit();
+         m.graphs = .empty;
+-        m.no_graph = std.c.getenv("TF_ERGO_NO_GRAPH") != null;
+-        m.profile = std.c.getenv("TF_ERGO_PROFILE") != null;
++        m.ev_vdone_valid = false;
++        m.no_graph = envBoolDefault("TF_ERGO_NO_GRAPH", false);
++        m.profile = envBoolDefault("TF_ERGO_PROFILE", false);
+         m.prefill_pipeline = envBoolDefault("TF_ERGO_PREFILL_PIPELINE", true);
+         m.prefill_l0_pipe = envBoolDefault("TF_ERGO_PREFILL_L0_PIPE", true);
+         m.prefill_l63_pipe = envBoolDefault("TF_ERGO_PREFILL_L63_PIPE", true);
+@@ -2472,6 +2475,8 @@
+         var pending_dr_record: bool = false;
+
+         for (0..cfg.num_layers) |li| {
++            m.gemms.layer = li;
++            defer m.gemms.layer = null;
+             const L = m.w.layers[li];
+             const kv = m.kv[li];
+             const next_norm = if (li + 1 < cfg.num_layers) m.w.layers[li + 1].attention_norm else m.w.norm;
+@@ -8191,6 +8196,8 @@
+
+     pub fn prefillChunk(m: *Model, s: Stream, slot: u32, p0: usize, tokens: []const i64, head_mode: HeadMode) !void {
+         if (tokens.len == 0 or tokens.len > MAX_ROWS) return error.BadRows;
++        m.gemms.offset = p0;
++        defer m.gemms.offset = null;
+         var fallback_pf: PrefillStage = undefined;
+         var pf_slot: u8 = 0;
+         const pf: *PrefillStage = if (m.h_pf_stage) |hp| blk: {
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -46,6 +46,7 @@
+ pub const LoneRun = *const fn (ctx: *anyopaque, s: *lanes.Stream, hooks: *anyopaque, committed: *const fn (*anyopaque) void, yield: *const fn (*anyopaque) bool, resumed: bool) anyerror!bool;
+
+ pub const Loaded = struct {
++    idle_prefix: bool = false,
+     backend: be.Backend,
+     facts: lanes.Model,
+     rows: u32,
+@@ -74,6 +75,7 @@
+     held_x1bc_conf: f32 = 0.5,
+     held_axb: u32 = 0xFFFF_FFFF,
+     held_axb_conf: f32 = 0.5,
++    scheduled: u32 = 0, // planning only, never readable before finishDraft
+     nheld: u32 = 0,
+     tree_toks: [dspark.DRAFTS]u32 = @splat(0),
+     tree_parents: [dspark.DRAFTS]i32 = @splat(-1),
+@@ -120,6 +122,7 @@
+     e: *Engine,
+     lanes: std.AutoHashMapUnmanaged(*lanes.Stream, Lane) = .empty,
+     free: u32,
++    failed: std.atomic.Value(bool) = .init(false),
+     prefixes: prefix.Cache = .{},
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+@@ -269,9 +272,15 @@
+         return @ptrCast(@alignCast(p));
+     }
+
++    fn flushPrefix(p: *anyopaque, retain: u32, dropped: *u32, bytes: *u64) void {
++        const l = of(p);
++        l.prefixes.flush(l.gpa, retain, dropped, bytes);
++    }
++
+     pub fn backend(l: *Lanes) be.Backend {
+         return .{
+             .ptr = l,
++            .idle_flush = if (l.prefixes.enabled) .{ .ctx = l, .run = flushPrefix } else null,
+             .first_before_draft = true,
+             .lazy_tree = true,
+             .vtable = &.{
+@@ -932,7 +941,7 @@
+
+     fn ensureLane(l: *Lanes, s: *lanes.Stream) !*Lane {
+         const ids = s.prompt();
+-        if (ids.len == 0 or ids.len + s.max_new + dspark.BLOCK > l.e.model.context) return error.PromptTooLong;
++        if (ids.len == 0 or ids.len + s.max_new > l.e.context) return error.PromptTooLong;
+         const gop = try l.lanes.getOrPut(l.gpa, s);
+         if (!gop.found_existing) {
+             s.cached = 0;
+@@ -963,8 +972,10 @@
+         const head_mode: fwd.HeadMode = if (!last) .none else if (greedy) .argmax else .logits_bf16;
+         const rule: ?cuda.sample.Rule = if (last and !greedy) cuda.sample.rule(s.sampling.?) else null;
+         const meta: i32 = @intCast(ids.len - 1);
+-        errdefer l.prefixes.disable(l.gpa);
+-        try l.e.promptChunk(lane.slot, at, toks[0..n], head_mode, rule, meta);
++        l.e.promptChunk(lane.slot, at, toks[0..n], head_mode, rule, meta) catch |err| {
++            l.poison(err);
++            return err;
++        };
+         lane.progress.verified(at + n, 0);
+         if (last) {
+             const tok: u32 = if (greedy) @intCast(l.e.ids[0]) else l.e.sampled[0];
+@@ -989,12 +1000,14 @@
+         return std.math.clamp(adj, 0.01, 0.995);
+     }
+
+-    fn recordPathRelocs(lane: *Lane, base_pos: u64, path: []const u32) void {
++    fn recordPathRelocs(lane: *Lane, base_pos: u64, path: []const u32) !void {
++        if (path.len == 0) return;
+         if (lane.last_compacted_pos == base_pos) return;
+         lane.last_compacted_pos = base_pos;
+         lane.pending_reloc_n = 0;
+         for (1..path.len) |j| {
+-            if (path[j] != @as(u32, @intCast(j)) and lane.pending_reloc_n < dspark.DRAFTS) {
++            if (path[j] != @as(u32, @intCast(j))) {
++                if (lane.pending_reloc_n >= dspark.DRAFTS) return error.TooManyKvRelocs;
+                 const idx = lane.pending_reloc_n;
+                 lane.pending_reloc_src[idx] = @intCast(base_pos + path[j]);
+                 lane.pending_reloc_dst[idx] = @intCast(base_pos + j);
+@@ -1003,13 +1016,14 @@
+         }
+     }
+
+-    fn collectPendingRelocs(l: *Lanes, out: []fwd.KvReloc) usize {
++    fn collectPendingRelocs(l: *Lanes, out: []fwd.KvReloc) !usize {
+         var nr: usize = 0;
+         var it = l.lanes.valueIterator();
+         while (it.next()) |lane| {
+             if (lane.pending_reloc_n == 0) continue;
+             for (0..lane.pending_reloc_n) |i| {
+-                if (nr < out.len) {
++                if (nr >= out.len) return error.TooManyKvRelocs;
++                {
+                     out[nr] = .{
+                         .slot = lane.slot,
+                         .src_pos = lane.pending_reloc_src[i],
+@@ -1024,16 +1038,37 @@
+     }
+
+     fn flushPendingRelocs(l: *Lanes) !void {
+-        errdefer l.prefixes.disable(l.gpa);
+         var relocs: [32]fwd.KvReloc = undefined;
+-        const nr = l.collectPendingRelocs(&relocs);
+-        if (nr > 0) try l.e.compactKv(relocs[0..nr]);
++        const nr = l.collectPendingRelocs(&relocs) catch |err| {
++            l.poison(err);
++            return err;
++        };
++        if (nr > 0) l.e.compactKv(relocs[0..nr]) catch |err| {
++            l.poison(err);
++            return err;
++        };
++    }
++
++    // A CUDA/TP failure can leave shared buffers and follower state uncertain.
++    // Never retry the same batch or serve previously staged candidates.
++    fn poison(l: *Lanes, err: anyerror) void {
++        if (l.failed.swap(true, .acq_rel)) return;
++        l.prefixes.disable(l.gpa);
++        l.draft_pending = false;
++        l.draft_batch_n = 0;
++        var it = l.lanes.valueIterator();
++        while (it.next()) |lane| {
++            lane.nheld = 0;
++            lane.scheduled = 0;
++            lane.ntree = 0;
++            lane.pending_reloc_n = 0;
++        }
++        std.log.warn("ergo backend failed ({s}), stop serving and restart all ranks", .{@errorName(err)});
+     }
+
+     fn ensureDraftSynced(l: *Lanes) !void {
+-        errdefer l.prefixes.disable(l.gpa);
++        if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
+         if (!l.draft_pending) return;
+-        l.draft_pending = false;
+         const n = l.draft_batch_n;
+         const K = l.draft_batch_k;
+         var out: [dspark.MAX_STREAMS * dspark.DRAFTS]i32 = undefined;
+@@ -1041,7 +1076,12 @@
+         var out_alts: [dspark.MAX_STREAMS * 3]dspark.Drafter.AltStep = undefined;
+         var out_sib: [dspark.MAX_STREAMS]dspark.Drafter.SibExtra = undefined;
+         const dr_t0: i96 = if (l.r44_log) std.Io.Clock.awake.now(l.io).toNanoseconds() else 0;
+-        try l.e.finishDraft(n, K, out[0 .. n * K], out_conf[0 .. n * K], out_alts[0 .. n * 3], out_sib[0..n]);
++        l.e.finishDraft(n, K, out[0 .. n * K], out_conf[0 .. n * K], out_alts[0 .. n * 3], out_sib[0..n]) catch |err| {
++            l.poison(err);
++            return err;
++        };
++        l.draft_pending = false;
++        l.draft_batch_n = 0;
+         if (l.r44_log) {
+             l.r44_last_dr_ms = @as(f64, @floatFromInt(std.Io.Clock.awake.now(l.io).toNanoseconds() - dr_t0)) / 1e6;
+         }
+@@ -1078,6 +1118,7 @@
+             lane.held_x1bc_conf = out_sib[i].x1bc_conf;
+             lane.held_axb = if (out_sib[i].axb >= 0) @intCast(out_sib[i].axb) else 0xFFFF_FFFF;
+             lane.held_axb_conf = out_sib[i].axb_conf;
++            lane.scheduled = 0;
+             lane.nheld = d;
+             lane.ntree = 0;
+         }
+@@ -1101,6 +1142,7 @@
+
+     fn firstFn(p: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
+         const l = of(p);
++        if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
+         if (position != s.prompt_len) return error.PositionMismatch;
+         const lane = l.lanes.get(s) orelse return error.UnknownStream;
+         return lane.first_handle;
+@@ -1112,13 +1154,13 @@
+
+     fn readFn(p: *anyopaque, handle: u64) anyerror!u32 {
+         const l = of(p);
++        if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
+         if (handle >= l.next or l.next - handle > ring) return error.NoSuchToken;
+         return l.drawn[handle % ring];
+     }
+
+     fn verifyFn(p: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+         const l = of(p);
+-        errdefer l.prefixes.disable(l.gpa);
+         try l.ensureDraftSynced();
+         try l.flushPendingRelocs();
+         var rows: [fwd.MAX_DECODE_ROWS]fwd.Row = undefined;
+@@ -1181,9 +1223,15 @@
+         const ver_t0: i96 = if (l.r44_log) std.Io.Clock.awake.now(l.io).toNanoseconds() else 0;
+         const fb_before: u64 = l.e.nuc_fast_fb_rounds;
+         if (all_greedy) {
+-            try l.e.forwardGreedy(rows[0..n]);
++            l.e.forwardGreedy(rows[0..n]) catch |err| {
++                l.poison(err);
++                return err;
++            };
+         } else {
+-            try l.e.forwardSample(rows[0..n], rules[0..n], metas[0..n], if (l.dspark_rej and l.e.dr != null) draft_idx[0..n] else null);
++            l.e.forwardSample(rows[0..n], rules[0..n], metas[0..n], if (l.dspark_rej and l.e.dr != null) draft_idx[0..n] else null) catch |err| {
++                l.poison(err);
++                return err;
++            };
+         }
+         if (l.r44_log and !all_greedy) {
+             const ver_ms = @as(f64, @floatFromInt(std.Io.Clock.awake.now(l.io).toNanoseconds() - ver_t0)) / 1e6;
+@@ -1528,10 +1576,14 @@
+
+     fn keepFn(p: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
+         const l = of(p);
++        if (l.failed.load(.acquire)) return error.ErgoBackendFailed;
+         for (windows, paths) |w, path| {
+             const lane = l.lanes.getPtr(w.stream) orelse continue;
+             if (w.positions.len > 0) {
+-                recordPathRelocs(lane, w.positions[0] - 1, path);
++                recordPathRelocs(lane, w.positions[0] - 1, path) catch |err| {
++                    l.poison(err);
++                    return err;
++                };
+             }
+         }
+     }
+@@ -1539,7 +1591,7 @@
+     fn heldDepthFn(p: *anyopaque, s: *lanes.Stream) u32 {
+         const l = of(p);
+         const lane = l.lanes.get(s) orelse return 0;
+-        return lane.nheld;
++        return if (l.draft_pending) @max(lane.scheduled, lane.nheld) else lane.nheld;
+     }
+
+     fn priceSib(p_top: f64, d1: f32, q_share: f32, alpha: f64, beta: f64, cap: f64, q_blend: f64, q_gamma: f64, q_pow: f64) f64 {
+@@ -1863,18 +1915,23 @@
+
+     fn draftFn(p: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+         const l = of(p);
+-        errdefer l.prefixes.disable(l.gpa);
++        try l.ensureDraftSynced();
+         const dr = l.e.dr orelse return;
+-        try l.ensureDraftSynced();
+         // Record any tree path compactions from finalized outcomes BEFORE launching async draft!
+         for (requests) |r| {
+             const lane = l.lanes.getPtr(r.stream) orelse continue;
+             if (r.rows) |path| {
+-                recordPathRelocs(lane, r.start, path);
++                recordPathRelocs(lane, r.start, path) catch |err| {
++                    l.poison(err);
++                    return err;
++                };
+             }
+         }
+         var relocs_buf: [32]fwd.KvReloc = undefined;
+-        var n_relocs = l.collectPendingRelocs(&relocs_buf);
++        var n_relocs = l.collectPendingRelocs(&relocs_buf) catch |err| {
++            l.poison(err);
++            return err;
++        };
+         const Entry = struct { token: i64, pos0: u32, slot: u32, smeta: dspark.SampleMeta, stream: *lanes.Stream, lane: *Lane, depth: u32, req_k: u32 };
+         var batch: [dspark.MAX_STREAMS]Entry = undefined;
+         var n: usize = 0;
+@@ -1954,7 +2011,10 @@
+             try l.runDraftBatch(batch[0..n], l.async_draft, relocs_buf[0..n_relocs]);
+             n_relocs = 0;
+         } else if (n_relocs > 0) {
+-            try l.e.compactKv(relocs_buf[0..n_relocs]);
++            l.e.compactKv(relocs_buf[0..n_relocs]) catch |err| {
++                l.poison(err);
++                return err;
++            };
+         }
+     }
+
+@@ -1971,7 +2031,10 @@
+             smeta[i] = b.smeta;
+             if (b.req_k > max_req) max_req = b.req_k;
+         }
+-        const K = try l.e.draftAsync(toks[0..batch.len], pos0[0..batch.len], sl[0..batch.len], smeta[0..batch.len], max_req, true, true, relocs);
++        const K = l.e.draftAsync(toks[0..batch.len], pos0[0..batch.len], sl[0..batch.len], smeta[0..batch.len], max_req, true, true, relocs) catch |err| {
++            l.poison(err);
++            return err;
++        };
+         for (batch) |b| b.lane.progress.drafted(b.pos0, K);
+         if (l.r24_log) {
+             const kb: usize = dspark.kBucketOf(K);
+@@ -1985,7 +2048,8 @@
+                 const d = @min(b.depth, @as(u32, @intCast(K)));
+                 l.draft_streams[i] = b.stream;
+                 l.draft_depths[i] = d;
+-                b.lane.nheld = d;
++                b.lane.nheld = 0;
++                b.lane.scheduled = d;
+             }
+             return;
+         }
+@@ -1993,7 +2057,10 @@
+         var out_conf: [dspark.MAX_STREAMS * dspark.DRAFTS]f32 = undefined;
+         var out_alts: [dspark.MAX_STREAMS * 3]dspark.Drafter.AltStep = undefined;
+         var out_sib: [dspark.MAX_STREAMS]dspark.Drafter.SibExtra = undefined;
+-        try l.e.finishDraft(batch.len, K, out[0 .. batch.len * K], out_conf[0 .. batch.len * K], out_alts[0 .. batch.len * 3], out_sib[0..batch.len]);
++        l.e.finishDraft(batch.len, K, out[0 .. batch.len * K], out_conf[0 .. batch.len * K], out_alts[0 .. batch.len * 3], out_sib[0..batch.len]) catch |err| {
++            l.poison(err);
++            return err;
++        };
+         for (batch, 0..) |b, i| {
+             const d = @min(b.depth, @as(u32, @intCast(K)));
+             for (0..d) |j| {
+@@ -2016,7 +2083,7 @@
+
+     fn releaseFn(p: *anyopaque, s: *lanes.Stream) void {
+         const l = of(p);
+-        l.ensureDraftSynced() catch l.prefixes.disable(l.gpa);
++        l.ensureDraftSynced() catch |err| l.poison(err);
+         const kv = l.lanes.fetchRemove(s) orelse return;
+         l.prefixes.save(l.gpa, kv.value.slot, kv.value.filled, kv.value.progress, s);
+         l.free |= @as(u32, 1) << @intCast(kv.value.slot);
+@@ -2055,9 +2122,10 @@
+ }
+
+ fn buildTpConfig(o: Options) !tp.Config {
+-    var c: tp.Config = tp.Config.parseFor(&envGet, o.tp, o.rank) catch .{ .world = o.tp, .rank = o.rank };
++    var c: tp.Config = try tp.Config.parseFor(&envGet, o.tp, o.rank);
+     if (o.master) |m| c.master = m;
+     if (o.master_port != 0) {
++        if (o.master_port > std.math.maxInt(u16) - 7) return error.BadTpPort;
+         c.port = o.master_port;
+         c.link_port = o.master_port + 7;
+     }
+@@ -2067,6 +2135,7 @@
+ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
+     _ = kernels;
+     if (o.lanes == 0 or o.lanes > 32) return error.Slots;
++    if (envBoolDefault("TF_ERGO_DSPARK_REJ", false) and o.lanes > dspark.MAX_STREAMS) return error.UnsupportedRejectionSlots;
+     if (o.tp != 4) return error.ErgoRequiresTp4;
+     if (comptime @import("builtin").os.tag == .windows) return error.ErgoTpPlatform;
+
+@@ -2091,6 +2160,7 @@
+     const e = try Engine.init(gpa, io, ctx.d, dir, su, session);
+     errdefer e.deinit();
+
++    if (envBoolDefault("TF_ERGO_DSPARK_REJ", false) and (e.dr == null or !e.dr.?.markov_w2.is_q8)) return error.RejectionNeedsQ8Drafter;
+     const own = try gpa.create(Owned);
+     errdefer gpa.destroy(own);
+     own.* = .{
+@@ -2108,7 +2178,7 @@
+                 .draft_ring = if (e.dr) |dr| dr.ring else 0,
+                 .draft_window = if (e.dr) |dr| dr.window else 0,
+             },
+-            .conf_log = (envGet("TF_ERGO_CONF_LOG") != null),
++            .conf_log = envBoolDefault("TF_ERGO_CONF_LOG", false),
+             .conf_cal = envBoolDefault("TF_ERGO_CONF_CAL", false),
+             .conf_cal_greedy = envBoolDefault("TF_ERGO_CONF_CAL_GREEDY", false),
+             .cal_coherent = envBoolDefault("TF_ERGO_CAL_COHERENT", false),
+@@ -2186,6 +2256,7 @@
+
+     return .{
+         .backend = own.l.backend(),
++        .idle_prefix = own.l.prefixes.enabled,
+         .facts = own.l.facts(),
+         .rows = max_window,
+         .stream_bytes = 0,
+@@ -2197,6 +2268,11 @@
+     };
+ }
+
++pub fn healthy(p: *anyopaque) bool {
++    const own: *Owned = @ptrCast(@alignCast(p));
++    return !own.l.failed.load(.acquire);
++}
++
+ fn followFn(p: *anyopaque) anyerror!void {
+     const own: *Owned = @ptrCast(@alignCast(p));
+     try own.e.follow();
+@@ -2211,6 +2287,7 @@
+
+ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+     return switch (err) {
++        error.ErgoBackendFailed => "Ergo backend failed, restart all ranks and inspect the first failure",
+         error.PromptTooLong => "the prompt and its reply exceed this server's context window: shorten it or lower max_tokens",
+         error.NoFreeSlot => "every stream slot is busy: retry once another request ends",
+         error.ErgoRequiresTp4 => "Ergo-1.1T-EXL3 serves at --tp 4 only (spark1 through spark4)",
+--- a/zig/src/families/ergo/slot_prefix.zig
++++ b/zig/src/families/ergo/slot_prefix.zig
+@@ -51,6 +51,13 @@
+
+ pub const Cache = struct {
+     enabled: bool = false,
++    stats: struct {
++        empty: u64 = 0,
++        mismatch: u64 = 0,
++        ring: u64 = 0,
++        excluded: u64 = 0,
++        hit: u64 = 0,
++    } = .{},
+     entries: [32]Entry = @splat(.{}),
+     tick: u64 = 0,
+     local_ring: usize = 4608,
+@@ -63,13 +70,35 @@
+         c.enabled = false;
+     }
+
++    // Runs on the engine thread only after active requests have drained.
++    // Drop host IDs, not device allocations owned by the physical slots.
++    pub fn flush(c: *Cache, a: Allocator, retain: u32, dropped: *u32, bytes: *u64) void {
++        dropped.* = 0;
++        bytes.* = 0;
++        var keep: [32]bool = @splat(false);
++        for (0..@min(retain, c.entries.len)) |_| {
++            var best: ?usize = null;
++            for (c.entries, 0..) |entry, i| {
++                if (keep[i] or entry.ids.len == 0) continue;
++                if (best == null or entry.stamp > c.entries[best.?].stamp) best = i;
++            }
++            keep[best orelse break] = true;
++        }
++        for (&c.entries, 0..) |*entry, i| {
++            if (keep[i] or entry.ids.len == 0) continue;
++            dropped.* += 1;
++            bytes.* += entry.ids.len * @sizeOf(u32);
++            entry.clear(a);
++        }
++    }
++
+     pub fn disable(c: *Cache, a: Allocator) void {
+         if (!c.enabled) return;
+         c.deinit(a);
+         std.log.warn("Ergo prefix reuse disabled after backend error until restart", .{});
+     }
+
+-    fn match(c: *const Cache, entry: *const Entry, ids: []const u32) usize {
++    fn match(c: *const Cache, entry: *const Entry, ids: []const u32, blocked: *bool) usize {
+         // Re-evaluate the final row even on exact replay, including sampling.
+         const end = @min(entry.ids.len, ids.len - 1);
+         const min_match = @max(@as(usize, 32), entry.prompt_len -| 32);
+@@ -77,8 +106,11 @@
+         var at: usize = 0;
+         while (at < end and entry.ids[at] == ids[at]) : (at += 1) {}
+         if (at < min_match) return 0;
+-        if (!intact(entry.highest, at, c.local_ring, c.local_window)) return 0;
+-        if (!intact(entry.highest, at, c.draft_ring, c.draft_window)) return 0;
++        if (!intact(entry.highest, at, c.local_ring, c.local_window) or
++            !intact(entry.highest, at, c.draft_ring, c.draft_window)) {
++            blocked.* = true;
++            return 0;
++        }
+         return at;
+     }
+
+@@ -87,15 +119,27 @@
+         var hit = Hit{ .slot = @ctz(free) };
+         if (!c.enabled) return hit;
+         const reuse = eligible(s);
++        var blocked = false;
++        var occupied = false;
+         var mask = free;
+         while (mask != 0) : (mask &= mask - 1) {
+             const slot: u32 = @ctz(mask);
+             const entry = &c.entries[slot];
+-            const at = if (reuse) c.match(entry, ids) else 0;
++            occupied = occupied or entry.ids.len != 0;
++            const at = if (reuse) c.match(entry, ids, &blocked) else 0;
+             // Prefer an empty or least recently released slot on a cold miss.
+             if (at > hit.at or (hit.at == 0 and entry.stamp < c.entries[hit.slot].stamp)) {
+                 hit = .{ .slot = slot, .at = at, .highest = if (at > 0) entry.highest else 0 };
+             }
++        }
++        const counter = if (!reuse) &c.stats.excluded else if (hit.at != 0) &c.stats.hit else if (blocked)
++            &c.stats.ring
++        else if (occupied) &c.stats.mismatch else &c.stats.empty;
++        counter.* += 1;
++        const v = c.stats;
++        const total = v.hit + v.empty + v.excluded + v.mismatch + v.ring;
++        if (total == 1 or total % 64 == 0 or (hit.at != 0 and v.hit == 1)) {
++            std.log.info("ergo idle prefix hits={d} empty={d} excluded={d} mismatch={d} ring={d}", .{ v.hit, v.empty, v.excluded, v.mismatch, v.ring });
+         }
+         c.entries[hit.slot].clear(a);
+         return hit;
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -475,6 +475,7 @@
+         .cuda_pool_after_warmup = pool_sizing,
+         .policy = if (@hasField(@TypeOf(loaded), "policy")) loaded.policy else "",
+         .prompt_cache = h.store != null,
++        .idle_prefix = if (@hasField(L, "idle_prefix")) loaded.idle_prefix else false,
+         .decode_share = o.decode_share,
+         .default_decode_share = 0.25, // #3397: shares long fills only (past Share.default_arm_rows); short prompts keep main's cells
+         .prompt_cache_capacity = cache_capacity,
+--- a/zig/src/native/cuda_startup_phase.zig
++++ b/zig/src/native/cuda_startup_phase.zig
+@@ -34,6 +34,7 @@
+     h.host.explain = explain;
+     h.host.health = @import("cuda_readiness.zig").source(h);
+     h.host.cache = h.store;
++    if (info.idle_prefix) h.host.idle_flush = h.inner.idle_flush;
+     if (h.prompts) |p| h.host.page_disk = p.store.disk;
+     h.host.warm_quiet = if (info.warm_turns) warm_quiet else 0;
+     if (h.lone != null) h.host.lone = .{ .ctx = h, .run = callbacks.loneRun, .sampled = true, .logprobs = h.inner.vtable.first_row != null, .structures = h.inner.vtable.first_masked != null, .min_budget = nemotron.native.lone_min_budget, .resumes = true };
+--- a/zig/src/server/cache_flush.zig
++++ b/zig/src/server/cache_flush.zig
+@@ -63,14 +63,15 @@
+     return .{ .object = o };
+ }
+
+-fn retainFromBody(a: Allocator, raw: []const u8) (Allocator.Error || error{InvalidRetain})!u32 {
++fn retainFromBody(a: Allocator, raw: []const u8, private: bool) (Allocator.Error || error{InvalidRetain})!u32 {
+     if (raw.len == 0) return 0;
+     const parsed = try json.parse(a, raw);
+     const body = switch (parsed) {
+         .ok => |v| v,
+-        .err => return 0, // a body without usable retain JSON remains the old full flush
++        .err => return if (private) error.InvalidRetain else 0,
+     };
+-    if (body != .object) return 0;
++    if (body != .object) return if (private) error.InvalidRetain else 0;
++    if (private and body.object.count() > 0 and (body.object.count() != 1 or body.get("retain") == null)) return error.InvalidRetain;
+     const field = body.get("retain") orelse return 0;
+     if (field != .int) return error.InvalidRetain;
+     const n = field.int64() orelse return error.InvalidRetain;
+@@ -89,11 +90,12 @@
+         const message = "without API keys, only a direct loopback caller may flush the prompt cache";
+         return routes.sendValue(conn, a, 403, failure(a, message, "permission_error", "loopback_only") catch return);
+     }
+-    // main read and dropped the body here and flushed all: a body not read, or refused, is still that full flush
++    // Keep legacy snapshot semantics. A failed read must not evict private slot IDs.
++    const private = srv.info.idle_prefix;
+     const raw: []const u8 = if (http_body.read(conn, a, http_body.limit)) |body| switch (body) {
+         .ok => |b| b,
+-        .refused => "",
+-    } else |_| "";
++        .refused => if (private) return conn.sendError(a, 400, "invalid flush body", null) catch {} else "",
++    } else |_| if (private) return conn.sendError(a, 500, "cannot read flush body", null) catch {} else "";
+     // --idle-unload: a resident engine is not parked under the flush; a parked one is not loaded for it
+     const idle = srv.idle_manager;
+     if (idle) |m| m.begin();
+@@ -102,8 +104,8 @@
+         const message = "the model is unloaded: no state is in RAM, and those on disk stay until a flush while it is loaded";
+         return routes.sendValue(conn, a, 503, failure(a, message, "server_error", "model_unloaded") catch return);
+     };
+-    const retain = retainFromBody(a, raw) catch |err| switch (err) {
+-        error.OutOfMemory => 0, // no retention count was read: main dropped the body and flushed all
++    const retain = retainFromBody(a, raw, private) catch |err| switch (err) {
++        error.OutOfMemory => if (private) return conn.sendError(a, 500, "cannot parse flush body", null) catch {} else 0,
+         error.InvalidRetain => return routes.sendValue(conn, a, 400, failure(a, "retain must be a nonnegative 32-bit integer", "invalid_request_error", "invalid_request_error") catch return),
+     };
+     const got = answerRetaining(srv.gpa, srv.io, a, srv.engine, wait_ms, retain) catch return conn.sendError(a, 500, "out of memory", null) catch {};
+--- a/zig/src/server/cache_flush_test.zig
++++ b/zig/src/server/cache_flush_test.zig
+@@ -367,3 +367,28 @@
+     }
+     try t.expectEqual(@as(u32, 0), e.asks);
+ }
++
++test "prompt cache flush: malformed or unreadable private slot requests never evict" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var e: Engine = .{};
++    const srv = try serve(e.engine(), null);
++    defer srv.deinit();
++    srv.info.idle_prefix = true;
++    for ([_]Caller{
++        .{ .body = "{\"retain\":" },
++        .{ .body = "[]" },
++        .{ .body = "{\"retian\":2}" },
++        .{ .body = "{\"retain\":2}", .length = "40" },
++        .{ .body = "{\"retain\":2}", .fail_parse = true },
++    }) |input| {
++        const got = try call(srv, a, input);
++        try t.expect(got.status == 400 or got.status == 500);
++        try t.expectEqual(0, e.asks);
++    }
++    const success = try call(srv, a, .{ .body = "{\"retain\":1}" });
++    try t.expectEqual(200, success.status);
++    try t.expectEqual(1, e.asks);
++    try t.expectEqual(1, e.retain_seen);
++}
+--- a/zig/src/server/metrics.zig
++++ b/zig/src/server/metrics.zig
+@@ -210,9 +210,9 @@
+             for (@TypeOf(c).miss_reason_names, c.miss_reasons) |reason, v| if (v > 0)
+                 try w.print("{s}prompt_cache_miss_total{{reason=\"{s}\"}} {d}\n", .{ prefix, reason, v });
+         }
+-        const keeps = info.prompt_cache;
++        const keeps = info.prompt_cache or info.idle_prefix;
+         if (keeps) try gauge(w, "prompt_tokens_cached_total", "counter", "Prompt tokens of finished requests restored from kept prompt states.", snap.cached);
+-        if (keeps) try snap.cache.render(w, prefix);
++        if (info.prompt_cache) try snap.cache.render(w, prefix);
+         try gauge(w, "generation_tokens_total", "counter", "Generated tokens of finished requests.", snap.generation);
+         const live = streams[0..@min(status.streams, streams.len)];
+         try family(w, "kv_cache_usage_ratio", "gauge", "Tokens in a stream cache divided by that stream's context window.");
+@@ -597,3 +597,13 @@
+     }
+     try std.testing.expectEqualStrings(kept[0].items, kept[1].items);
+ }
++
++test "render counts idle slot hits without claiming a snapshot store" {
++    var m: Metrics = .{ .gpa = std.testing.allocator };
++    defer m.deinit();
++    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
++    defer out.deinit();
++    try m.render(std.testing.io, &out.writer, .{}, &.{}, .{ .idle_prefix = true }, null, 262144);
++    try std.testing.expect(std.mem.indexOf(u8, out.written(), "prefix_cache_hits_total 0") != null);
++    try std.testing.expect(std.mem.indexOf(u8, out.written(), "prompt_cache_states ") == null);
++}

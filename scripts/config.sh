@@ -26,7 +26,7 @@ if [[ -f "$REPO_ROOT/.env" ]]; then
 fi
 unset _cfg_key _cfg_line _cfg_value
 
-# --- pinned engine build (hashed into the image tag with docker/, patches/engine/*.patch, and patches/engine-mul1/*.patch) ---
+# --- pinned engine build (hashed with the selected patch directories) ---
 ERGO_MCG="${ERGO_MCG:-0}"
 if [[ "$ERGO_MCG" == 1 ]]; then
   ERGO_CODEBOOK="mcg"
@@ -36,8 +36,40 @@ else
 fi
 TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
 TF_REF="${TF_REF:-bf1a2eb229fca83bda61125122b22c4edd5a5033}"
-ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
-ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
+ERGO_EXTENDED="${ERGO_EXTENDED:-0}"
+ERGO_PREFIX="${ERGO_PREFIX:-off}"
+case "$ERGO_EXTENDED:$ERGO_MCG:$ERGO_PREFIX" in
+  0:0:off|0:1:off)
+    ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
+    ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
+    ;;
+  1:0:off|1:0:single-domain)
+    ZIG_VERSION="${ZIG_VERSION:-0.17.1}"
+    ZIG_SHA256="${ZIG_SHA256:-a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795}"
+    if [[ "$ZIG_VERSION" != 0.17.1 ]]; then
+      echo "ERGO_EXTENDED=1 requires Zig 0.17.1" >&2
+      return 2
+    fi
+    if [[ "$ERGO_PREFIX" == single-domain ]]; then
+      # Reject incompatible DSpark layouts before loading the checkpoint on all ranks.
+      if [[ ! "${CONTEXT:-262144}" =~ ^[1-9][0-9]{0,8}$ ]] || (( ${CONTEXT:-262144} < 65536 )) ||
+         [[ "${TF_ERGO_DSPARK_WINDOW:-65536}" != 65536 || "${TF_ERGO_DSPARK_CAUSAL:-1}" != 1 ||
+            "${TF_ERGO_DSPARK_S8_KV:-1}" != 1 || "${TF_ERGO_DSPARK_FP8_KV:-0}" != 0 ||
+            "${TF_ERGO_DSPARK_TAP_SHIFT:-0}" != 0 ]]; then
+        echo "Shared prefixes require context >= 65536 and the default causal DSpark 64K S8 layout" >&2
+        return 2
+      fi
+    fi
+    # BF16 QKV needs more memory. Use the four-slot FP8 settings by default.
+    CONTEXT="${CONTEXT:-262144}"
+    TF_ERGO_KV5="${TF_ERGO_KV5:-0}"
+    TF_ERGO_PREFILL_W8A8="${TF_ERGO_PREFILL_W8A8:-0}"
+    ;;
+  *)
+    echo "ERGO_EXTENDED must be 0 or 1 (mul1 only). ERGO_PREFIX=single-domain requires ERGO_EXTENDED=1." >&2
+    return 2
+    ;;
+esac
 SM="${SM:-121}"
 ZIG_CPU="${ZIG_CPU:-native}"
 IMAGE="${IMAGE:-}"
@@ -126,7 +158,7 @@ STOP_TIMEOUT="${STOP_TIMEOUT:-30}"
 READY_TIMEOUT="${READY_TIMEOUT:-1200}"
 DRY_RUN="${DRY_RUN:-0}"
 
-export REPO_ROOT ERGO_MCG ERGO_CODEBOOK TF_REPO TF_REF ZIG_VERSION ZIG_SHA256 SM ZIG_CPU IMAGE IMAGE_REPO DOCKER_BUILD_FLAGS TF_BIN
+export REPO_ROOT ERGO_MCG ERGO_EXTENDED ERGO_PREFIX ERGO_CODEBOOK TF_REPO TF_REF ZIG_VERSION ZIG_SHA256 SM ZIG_CPU IMAGE IMAGE_REPO DOCKER_BUILD_FLAGS TF_BIN
 export CONTAINER_NAME CONTAINER_USER TP WORKER WORKER2 WORKER3 SSH_OPTS
 export MASTER_ADDR SOCKET_IFNAME NCCL_IB_HCA NCCL_IB_GID_INDEX NCCL_CHANNELS NCCL_MAX_CTAS TF_COMM_BACKEND TF_TP_ROCE_FALLBACK TF_TP_ROCE_FAST TF_TP_ROCE_CPU TF_TP_MAILBOX_MAX_KB TF_TP_PLAN_PIN TF_TP_PLAN_LINK TF_ERGO_DENSE_Q8 PORT HOST NCCL_PORT SERVED_NAME
 export MODEL_DIR HF_REPO AUTO_DOWNLOAD NFS_SERVER NFS_MODEL_PATH NFS_VOLUME_NAME NFS_MOUNT_OPTS DSPARK_DIR DSPARK_HF_REPO NFS_DSPARK_PATH DSPARK_VOLUME_NAME

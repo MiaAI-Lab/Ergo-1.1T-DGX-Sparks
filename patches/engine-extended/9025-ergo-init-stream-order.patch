@@ -1,0 +1,180 @@
+--- a/zig/src/families/ergo/load.zig
++++ b/zig/src/families/ergo/load.zig
+@@ -7,6 +7,7 @@
+ const core = @import("core");
+ const config = @import("config.zig");
+ const prefetch = @import("prefetch.zig");
++const init_guard = @import("init_guard.zig");
+ const Config = config.Config;
+ const RankView = config.RankView;
+
+@@ -944,6 +945,9 @@
+         }
+     }
+
++    // Publish the final pointer and scale uploads before a non-blocking
++    // inference stream can consume them, even on the no-drafter path.
++    try cuda.Stream.borrowed(d, null).synchronize();
+     if (opt.log) {
+         const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e9;
+         std.log.info("ergo load: rank {d}/{d} ready in {d:.1}s ({d:.2} GiB data, {d:.2} GiB reserved, dense={s}, moe={s}, shared_in={d}/{d})", .{
+@@ -1319,8 +1323,9 @@
+         if (g.inited) return;
+         g.mod = try cuda.Module.load(g.d, cuda.kernels.exl3_experts);
+         errdefer g.mod.unload();
+-        g.stream = try cuda.Stream.init(g.d, true);
+-        errdefer g.stream.deinit();
++        // Pageable cuMemcpyHtoD_v2 may return before DMA completes. Keep the
++        // unpack kernels on that same default stream and fence once per chunk.
++        g.stream = cuda.Stream.borrowed(g.d, null);
+         g.f_unpack_k6 = try g.mod.function("ergo_exl3_mul1_unpack_k6");
+         g.f_unpack_k8 = try g.mod.function("ergo_exl3_mul1_unpack_k8");
+         g.f_unpack_k10 = try g.mod.function("ergo_exl3_mul1_unpack_k10");
+@@ -1350,16 +1355,16 @@
+         if (g.d_bf16) |*b| b.free();
+         g.h_chunk.deinit(g.gpa);
+         if (g.inited) {
+-            g.stream.deinit();
+             g.mod.unload();
+             g.inited = false;
+         }
+     }
+
+     fn uploadExl3Dense(g: *GpuExl3Dequant, ar: *Arena, st: *const DenseExl3Stage, use_q8: bool) !DenseMat {
+-        try g.ensureInit();
+         const K = st.k;
+         const N = st.n;
++        try init_guard.denseTiles(K, N);
++        try g.ensureInit();
+         const k2 = st.k2;
+         const f_unpack = switch (k2) {
+             6 => g.f_unpack_k6,
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -637,6 +637,8 @@
+         dr.out_drafts = try dr.arena.alloc(max_s * DRAFTS * 4);
+         dr.out_conf = try dr.arena.alloc(max_s * DRAFTS * 4);
+
++        // Stage all weights, KV clears and rejection metadata before using s.
++        try cuda.Stream.borrowed(d, null).synchronize();
+         if (use_lmhead_q4) {
+             const q4_ptr = try dr.arena.alloc(v.local_vocab * (H / 2));
+             const sc_ptr = try dr.arena.alloc(v.local_vocab * (H / 64) * 2);
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -12,6 +12,7 @@
+ const cuda = @import("cuda");
+ const tp = @import("tp");
+ const config = @import("config.zig");
++const init_guard = @import("init_guard.zig");
+ const load_ = @import("load.zig");
+ pub const dspark = @import("dspark.zig");
+ const Weights = load_.Weights;
+@@ -1195,13 +1196,14 @@
+             .sample_scratch = try m.arena.alloc(MAX_DECODE_ROWS * cuda.sample.Draws.row_scratch),
+             .w_deq = try m.arena.alloc(if (w.dense_q8) 2048 * 40960 * 2 else 16),
+         };
++        // Finish KV and split-K counter clears before non-blocking work.
++        try cuda.Stream.borrowed(d, null).synchronize();
++        // All fallible event creation must finish before the optional pins.
++        m.ev_pf_htod = try init_guard.prefillEvents(cuda.Event, d, m.ev_pf_htod.len);
+         var h_ptr: ?*anyopaque = null;
+         if (d.api.cuMemHostAlloc(&h_ptr, 16384, 1) == 0) {
+             m.h_stage = h_ptr;
+         }
+-        for (0..4) |ei| {
+-            m.ev_pf_htod[ei] = try cuda.Event.init(d, false);
+-        }
+         var h_pf: ?*anyopaque = null;
+         if (d.api.cuMemHostAlloc(&h_pf, 4 * @sizeOf(PrefillStage), 1) == 0) {
+             m.h_pf_stage = h_pf;
+@@ -1211,7 +1213,7 @@
+
+     pub fn deinit(m: *Model) void {
+         if (m.h_pf_stage) |hp| _ = m.d.api.cuMemFreeHost(hp);
+-        for (0..4) |ei| m.ev_pf_htod[ei].deinit();
++        for (&m.ev_pf_htod) |*event| event.deinit();
+         if (m.h_stage) |hp| _ = m.d.api.cuMemFreeHost(hp);
+         var it = m.graphs.valueIterator();
+         while (it.next()) |g| g.deinit();
+--- /dev/null
++++ b/zig/src/families/ergo/init_guard.zig
+@@ -0,0 +1,78 @@
++//! CPU-testable invariants at the Ergo loader / CUDA handoff.
++const std = @import("std");
++
++pub fn prefillEvents(comptime Event: type, d: anytype, comptime count: usize) ![count]Event {
++    var events: [count]Event = undefined;
++    var ready: usize = 0;
++    errdefer {
++        while (ready > 0) {
++            ready -= 1;
++            events[ready].deinit();
++        }
++    }
++    for (&events) |*event| {
++        event.* = try Event.init(d, false);
++        ready += 1;
++    }
++    return events;
++}
++
++pub fn denseTiles(k: usize, n: usize) !void {
++    // Both transforms launch whole groups of 128. A valid global 16x16
++    // trellis alone does not guarantee a complete group on each TP rank.
++    if (k == 0 or n == 0 or k % 128 != 0 or n % 128 != 0) return error.UnsupportedDenseTile;
++}
++
++const TestDriver = struct {
++    fail_at: usize,
++    allocated: usize = 0,
++    live: usize = 0,
++};
++
++const TestEvent = struct {
++    d: *TestDriver,
++    index: usize,
++
++    pub fn init(d: *TestDriver, timing: bool) !TestEvent {
++        if (timing) return error.UnexpectedTimingEvent;
++        if (d.allocated == d.fail_at) return error.OutOfEvents;
++        const index = d.allocated;
++        d.allocated += 1;
++        d.live += 1;
++        return .{ .d = d, .index = index };
++    }
++
++    pub fn deinit(event: *TestEvent) void {
++        // LIFO and exactly once, including partial initialization.
++        std.debug.assert(event.index + 1 == event.d.live);
++        event.d.live -= 1;
++    }
++};
++
++test "every prefill event allocation failure rolls back all previous handles" {
++    for (0..4) |fail_at| {
++        var d = TestDriver{ .fail_at = fail_at };
++        try std.testing.expectError(error.OutOfEvents, prefillEvents(TestEvent, &d, 4));
++        try std.testing.expectEqual(fail_at, d.allocated);
++        try std.testing.expectEqual(0, d.live);
++    }
++}
++
++test "successful initialization transfers all prefill handles to the caller" {
++    var d = TestDriver{ .fail_at = 4 };
++    var ev = try prefillEvents(TestEvent, &d, 4);
++    try std.testing.expectEqual(4, d.live);
++    for (0..4) |i| ev[3 - i].deinit();
++    try std.testing.expectEqual(0, d.live);
++}
++
++test "dense dequantization validates local K and N before launching unmasked 128-wide transforms" {
++    for ([_]usize{ 128, 1024, 2048, 2560, 8192, 65536 }) |n| {
++        try denseTiles(8192, n);
++        try denseTiles(n, 8192);
++    }
++    for ([_]usize{ 0, 16, 127, 2064, 8193 }) |n| {
++        try std.testing.expectError(error.UnsupportedDenseTile, denseTiles(8192, n));
++        try std.testing.expectError(error.UnsupportedDenseTile, denseTiles(n, 8192));
++    }
++}

@@ -1,0 +1,272 @@
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -9,7 +9,7 @@
+
+ pub const DraftKv = struct {
+     bytes: u64,
+-    dtype: enum { bf16, f16, fp8, fp8_bf16 },
++    dtype: enum { bf16, f16, fp8, fp8_bf16, rot_s8 },
+     scope: enum { stream, stream_limit, rank } = .stream,
+ };
+
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -372,7 +372,7 @@
+             .plain_streams = 0,
+             .allocate_shared_drafts = drafting and l.alloc_shared_drafts,
+             .draft_probabilities = drafting and has_conf,
+-            .draft_kv = if (l.e.dr) |dr| .{ .bytes = dr.kv_bytes, .dtype = if (dr.fp8_kv or dr.s8_kv) .fp8 else .bf16, .scope = .rank } else null,
++            .draft_kv = if (l.e.dr) |dr| .{ .bytes = dr.kv_bytes, .dtype = if (dr.s8_kv) .rot_s8 else if (dr.fp8_kv) .fp8 else .bf16, .scope = .rank } else null,
+             .speculate = drafting,
+             .speculate_early = false,
+             .draft_prior = if (drafting) &draft_prior else &.{},
+--- a/zig/src/server/ergo_telemetry.zig
++++ b/zig/src/server/ergo_telemetry.zig
+@@ -48,18 +48,35 @@
+     try o.put(a, "pool_free_tokens", try json.intValue(a, positions.free));
+ }
+
+-/// A fixed window with no retention has exactly two possible owners: its
+-/// admitted lane, or nobody. There is no placement allocator, so neither
+-/// layout blocks nor evictions can occur. Saturated lanes queue normally.
++/// DSpark allocates an independent ring per physical slot. The startup TP
++/// receipt already verifies equal allocations across all ranks. These bytes
++/// belong to the per-rank metrics, never to the target's logical positions.
++fn independentDraft(info: api.Info) bool {
++    const kv = info.draft_kv orelse return true;
++    if (info.kv_head_ranks != 4 or kv.scope != .rank or info.lanes == 0 or kv.bytes == 0 or kv.bytes % info.lanes != 0) return false;
++    return switch (kv.dtype) {
++        .rot_s8, .fp8, .bf16 => true,
++        else => false,
++    };
++}
++
++/// The fixed-window index owns only the recorded prefix positions in an idle
++/// lane. A claim may evict them immediately: pool_free_tokens counts the full
++/// schedulable lane. No idle growth reservation or placement allocator exists.
+ pub fn cacheView(a: std.mem.Allocator, io: std.Io, epoch: ?u64, view: ?Windows, s: ledger.Snapshot, info: api.Info) !?json.Value {
+     const v = view orelse return null;
+     const p = v.positions orelse return null;
+     const work = s.work orelse return null;
+     const r = s.requests orelse return null;
+-    if (!v.phases.retention_disabled or info.idle_prefix or info.prompt_cache or info.cache_salt or info.warm_turns or
+-        info.prompt_cache_capacity != null or info.prompt_cache_plan != null or info.draft_kv != null or
+-        info.ledger != null or info.admit != null or info.folded_memory or info.slide_conversations or
+-        work.prefill_cache != 0 or r.restore_fallbacks != 0) return null;
++    if (info.prompt_cache or info.cache_salt or info.warm_turns or
++        info.prompt_cache_capacity != null or info.prompt_cache_plan != null or !independentDraft(info) or
++        info.ledger != null or info.admit != null or info.folded_memory or info.slide_conversations) return null;
++    if (v.phases.idle) |c| {
++        // During admission and teardown the host and backend may temporarily
++        // disagree. Publish neither duplicate ownership nor guessed zeroes.
++        if (!info.idle_prefix or v.phases.retention_disabled or c.active != r.running or c.states > v.lanes - r.running or
++            c.positions < c.states or c.positions > @as(u64, c.states) * info.context_window or c.positions > p.free) return null;
++    } else if (info.idle_prefix or !v.phases.retention_disabled or work.prefill_cache != 0 or r.restore_fallbacks != 0) return null;
+     const start = epoch orelse return null;
+     const now = std.math.cast(u64, std.Io.Clock.real.now(io).toNanoseconds()) orelse return null;
+     const active = @as(u64, r.running) * info.context_window;
+@@ -74,9 +91,14 @@
+     const pool = try json.newObject(a);
+     try pool.put(a, "capacity_positions", try json.intValue(a, p.total));
+     try pool.put(a, "active_reserved_positions", try json.intValue(a, active));
+-    try pool.put(a, "unclaimed_positions", try json.intValue(a, p.free));
+-    for ([_][]const u8{ "retained_prefix_positions", "retained_growth_positions", "valid_states", "invalidations_total", "placement_blocks_total" }) |name|
+-        try pool.put(a, name, .{ .int = "0" });
++    const idle = v.phases.idle;
++    const kept = if (idle) |c| c.positions else 0;
++    try pool.put(a, "unclaimed_positions", try json.intValue(a, p.free - kept));
++    try pool.put(a, "retained_prefix_positions", try json.intValue(a, kept));
++    try pool.put(a, "retained_growth_positions", .{ .int = "0" });
++    try pool.put(a, "valid_states", try json.intValue(a, if (idle) |c| c.states else @as(u32, 0)));
++    try pool.put(a, "invalidations_total", try json.intValue(a, if (idle) |c| c.invalidations else @as(u64, 0)));
++    try pool.put(a, "placement_blocks_total", .{ .int = "0" });
+     try o.put(a, "pool", .{ .object = pool });
+     const prompt = try json.newObject(a);
+     try prompt.put(a, "enabled", .{ .bool = false });
+--- a/zig/src/server/pair_health_test.zig
++++ b/zig/src/server/pair_health_test.zig
+@@ -446,3 +446,173 @@
+     try t.expect(std.mem.indexOf(u8, unavailable, "pair_failed 0") == null);
+     try t.expect(std.mem.indexOf(u8, unavailable, "kv_shard_rank_kv_bytes") == null);
+ }
++
++test "pair failure: Ergo reports one coherent physical idle prefix ledger across claims and restores" {
++    const Stub = struct {
++        fn run(_: *anyopaque, _: u32, _: *u32, _: *u64) void {}
++    };
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var state: State = .{};
++    var rig: Rig = .{};
++    try rig.init(&state);
++    defer rig.deinit();
++    var census: lanes.backend.Backend.IdleCensus = .{};
++    rig.host.info_.lanes = 4;
++    rig.host.info_.context_window = 262144;
++    rig.host.info_.idle_prefix = true;
++    rig.host.idle_flush = .{ .ctx = &state, .run = Stub.run, .census = &census };
++    rig.host.capacity = .{ .mode = .window };
++    const srv = try rig.server(null);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    srv.load.attach(srv.engine);
++    const before = (try cacheView(srv, a)).?.get("pool").?;
++    try t.expectEqual(1048576, before.get("unclaimed_positions").?.int64().?);
++    rig.host.lock();
++    census.store(.{ .active = 0, .states = 4, .positions = 65536, .invalidations = 3 });
++    rig.host.load.prefill_cache = 30000;
++    rig.host.load.restore_fallbacks = 1;
++    rig.host.unlock();
++    srv.metrics.note(t.io, 30512, 30000, 8, 0, 0, 7, 3, 0.25, 2.75, 0.25, null);
++    const idle = (try cacheView(srv, a)).?.get("pool").?;
++    try t.expectEqual(65536, idle.get("retained_prefix_positions").?.int64().?);
++    try t.expectEqual(0, idle.get("retained_growth_positions").?.int64().?);
++    try t.expectEqual(983040, idle.get("unclaimed_positions").?.int64().?);
++    try t.expectEqual(4, idle.get("valid_states").?.int64().?);
++    try t.expectEqual(3, idle.get("invalidations_total").?.int64().?);
++    try t.expect(std.mem.indexOf(u8, try health(srv, a), "\"pool_free_tokens\": 1048576") != null);
++    const producer = rig.host.load.producer.?;
++    const phase = srv.load.read().requests.?.phases.?;
++    var running = phase;
++    running.prefilling = 1;
++    running.decoding = 2;
++    producer.publish(.{ .running = 3, .phases = running }, .{}, .{ .mode = .window, .lanes_free = 1 });
++    try t.expect(try cacheView(srv, a) == null);
++    running.idle = .{ .active = 3, .states = 1, .positions = 1024, .invalidations = 4 };
++    producer.publish(.{ .running = 3, .phases = running }, .{}, .{ .mode = .window, .lanes_free = 1 });
++    const busy = (try cacheView(srv, a)).?.get("pool").?;
++    try t.expectEqual(3 * 262144, busy.get("active_reserved_positions").?.int64().?);
++    try t.expectEqual(261120, busy.get("unclaimed_positions").?.int64().?);
++    try t.expectEqual(1024, busy.get("retained_prefix_positions").?.int64().?);
++    for ([_]u64{ 0, 262145, std.math.maxInt(u64) }) |bad| {
++        running.idle.?.positions = bad;
++        producer.publish(.{ .running = 3, .phases = running }, .{}, .{ .mode = .window, .lanes_free = 1 });
++        try t.expect(try cacheView(srv, a) == null);
++    }
++    rig.host.lock();
++    census.store(null);
++    rig.host.unlock();
++    try t.expect(try cacheView(srv, a) == null);
++    rig.host.lock();
++    census.store(.{ .active = 1, .states = 0, .positions = 0, .invalidations = 4 });
++    rig.host.unlock();
++    try t.expect(try cacheView(srv, a) == null);
++    rig.host.lock();
++    rig.host.idle_flush.?.census = null;
++    rig.host.unlock();
++    try t.expect(try cacheView(srv, a) == null);
++}
++
++test "pair failure: concurrent idle census reads never mix two publication epochs" {
++    const Census = lanes.backend.Backend.IdleCensus;
++    const Publisher = struct {
++        fn write(c: *Census) void {
++            for (1..50001) |i| {
++                const n: u32 = @intCast(i % 4 + 1);
++                c.store(.{ .active = 4 - n, .states = n, .positions = i * 128, .invalidations = i });
++                if (i % 17 == 0) c.store(null);
++            }
++        }
++    };
++    var census: Census = .{};
++    const writer = try std.Thread.spawn(.{}, Publisher.write, .{&census});
++    {
++        defer writer.join();
++        for (0..50000) |_| {
++            const frame = census.read() orelse continue;
++            if (frame.invalidations == 0) {
++                try t.expectEqual(0, frame.positions);
++                try t.expectEqual(0, frame.active);
++                try t.expectEqual(0, frame.states);
++            } else {
++                try t.expectEqual(4, frame.active + frame.states);
++                try t.expectEqual(frame.invalidations % 4 + 1, frame.states);
++                try t.expectEqual(frame.invalidations * 128, frame.positions);
++            }
++        }
++    }
++    try t.expectEqual(50000, census.read().?.invalidations);
++}
++
++test "pair failure: TP4 DSpark bytes and FP8 target snapshots do not consume logical positions" {
++    const Fixture = struct {
++        combined: bool,
++        fn flush(_: *anyopaque, _: u32, _: *u32, _: *u64) void {}
++        fn report(ctx: *anyopaque, out: *api.Status.Tp) bool {
++            const f: *@This() = @ptrCast(@alignCast(ctx));
++            out.* = .{};
++            for (&out.ranks) |*r| r.* = .{
++                .kv_heads = 2,
++                .kv_bytes = 9327673344,
++                .draft_bytes = 746127360,
++                .snapshot_bytes = if (f.combined) 52005888 else 0,
++                .saved = @intFromBool(f.combined),
++                .restored = @intFromBool(f.combined),
++            };
++            return true;
++        }
++    };
++    for ([_]bool{ false, true }) |combined| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        var f = Fixture{ .combined = combined };
++        var rig: Rig = .{};
++        const kv = api.DraftKv{ .bytes = 746127360, .dtype = .rot_s8, .scope = .rank };
++        rig.cfg = try lanes.Config.init(t.allocator, .{ .exact_width = 16, .mtp = true, .speculate = true, .drafts = 8, .draft_kv = kv }, 16, 15);
++        rig.core = lanes.Engine.init(t.allocator, &rig.cfg, rig.target.stepped(), rig.clock.clock());
++        rig.host = api.LaneHost.init(t.allocator, t.io, &rig.core, .{ .lanes = 4, .kv_head_ranks = 4, .context_window = 262144, .idle_prefix = combined });
++        defer rig.deinit();
++        rig.host.capacity = .{ .mode = .window };
++        rig.host.tp = .{ .ctx = &f, .read = Fixture.report, .spill_disabled = true };
++        var census: lanes.backend.Backend.IdleCensus = .{};
++        if (combined) {
++            census.store(.{ .active = 0, .states = 2, .positions = 74000, .invalidations = 1 });
++            rig.host.idle_flush = .{ .ctx = &f, .run = Fixture.flush, .census = &census };
++            rig.host.load.prefill_cache = 36999;
++        }
++        const srv = try rig.server(null);
++        defer srv.deinit();
++        srv.markers = @import("reply_text.zig").ergo_markers;
++        srv.load.attach(srv.engine);
++        try t.expectEqual(kv, srv.info.draft_kv.?);
++        const o = try @import("json").newObject(a);
++        try @import("draft_kv.zig").put(a, o, srv.info.draft_kv);
++        const draft = o.get("draft_kv").?;
++        try t.expectEqualStrings("rot_s8", draft.strField("dtype").?);
++        try t.expectEqualStrings("rank", draft.strField("scope").?);
++        try t.expectEqual(746127360, draft.get("bytes").?.int64().?);
++        const pool = (try cacheView(srv, a) orelse return error.MissingDSparkCache).get("pool").?;
++        try t.expectEqual(1048576, pool.get("capacity_positions").?.int64().?);
++        try t.expectEqual(@as(i64, if (combined) 74000 else 0), pool.get("retained_prefix_positions").?.int64().?);
++        try t.expectEqual(@as(i64, if (combined) 974576 else 1048576), pool.get("unclaimed_positions").?.int64().?);
++        const wire = try metrics(srv, a);
++        try t.expectEqual(4, std.mem.count(u8, wire, "kv_shard_rank_draft_bytes{"));
++        try t.expectEqual(4, std.mem.count(u8, wire, "} 746127360\n"));
++        try t.expectEqual(@as(usize, if (combined) 4 else 0), std.mem.count(u8, wire, "} 52005888\n"));
++        for ([_]api.DraftKv{
++            .{ .bytes = 0, .dtype = .rot_s8, .scope = .rank },
++            .{ .bytes = 746127359, .dtype = .rot_s8, .scope = .rank },
++            .{ .bytes = 746127360, .dtype = .rot_s8, .scope = .stream },
++            .{ .bytes = 746127360, .dtype = .f16, .scope = .rank },
++        }) |bad| {
++            srv.info.draft_kv = bad;
++            try t.expect(try cacheView(srv, a) == null);
++        }
++        srv.info.draft_kv = kv;
++        srv.info.kv_head_ranks = 2;
++        try t.expect(try cacheView(srv, a) == null);
++    }
++}
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -82,7 +82,7 @@
+             const counts = srv.metrics.totals(srv.io);
+             const view = ergo.windows(snap, info_early);
+             try ergo.health(a, o, counts, view);
+-            if (srv.idle_manager == null and counts.cached == 0 and status.prompt_cache == null and status.disk == null and status.fsr == null)
++            if (srv.idle_manager == null and (counts.cached == 0 or info_early.idle_prefix) and status.prompt_cache == null and status.disk == null and status.fsr == null)
+                 cache = try ergo.cacheView(a, srv.io, srv.load.start_ns, view, snap, info_early);
+         }
+     }

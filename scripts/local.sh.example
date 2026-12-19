@@ -21,9 +21,10 @@ NFS_SERVER=10.80.0.1
 
 # --- serving (5-bit Hadamard KV cache via TF_ERGO_KV5=1 by default for mul1) -----------------------------------------
 KV=fp8
-TF_ERGO_KV5=1
+# Leave these unset for profile defaults (extended mul1 uses FP8 KV and 262144).
+# TF_ERGO_KV5=1
 PARALLEL=4
-CONTEXT=524288
+# CONTEXT=524288
 PREFILL_SHARE=0.68
 # TF_EXTRA_EOS=
 # SERVE_EXTRA_ARGS=

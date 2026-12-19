@@ -1,7 +1,7 @@
 # TensorFold native (Zig) CUDA server for Amazon-FMR/Ergo-1.1T-EXL3 (mul1 default, opt-in mcg) on 4x NVIDIA DGX Spark (GB10, sm_121, aarch64).
 #
 # TP=4 across spark1..spark4 over ConnectX-7 (NCCL + optional RoCE), weights served from spark1 over NFS.
-# Build context: recipe repository root (this file is docker/Dockerfile; patches/engine/ and patches/engine-mul1/ are COPYed).
+# Build context: recipe repository root (this file is docker/Dockerfile; the patch selector and three patch directories are copied).
 
 ARG CUDA_VERSION=13.3.1
 ARG UBUNTU=ubuntu24.04
@@ -51,14 +51,18 @@ RUN test -n "${TF_REF}" || { echo "TF_REF build arg is required" >&2; exit 1; } 
  && echo "TensorFold ${TF_REPO} ${TF_REF} -> ${commit}"
 
 ARG ERGO_MCG=0
+ARG ERGO_EXTENDED=0
 COPY patches/engine/ /opt/tf-patches/engine/
 COPY patches/engine-mul1/ /opt/tf-patches/engine-mul1/
+COPY patches/engine-extended/ /opt/tf-patches/engine-extended/
+COPY patches/series.sh /opt/tf-patches/series.sh
 RUN shopt -s nullglob \
- && patches=(/opt/tf-patches/engine/*.patch) \
- && if [[ "${ERGO_MCG}" != "1" ]]; then patches+=(/opt/tf-patches/engine-mul1/*.patch); fi \
+ && source /opt/tf-patches/series.sh \
+ && ergo_patch_series /opt/tf-patches \
  && for p in "${patches[@]}"; do \
       echo "apply ${p#/opt/tf-patches/}"; git apply --check "${p}" && git apply "${p}" || exit 1; \
     done \
+ && { echo "patches=${#patches[@]}"; sha256sum "${patches[@]}"; } > /opt/tf-patches/applied.sha256 \
  && echo "${#patches[@]} engine patch(es) applied (ERGO_MCG=${ERGO_MCG})" \
  && git status --short | sed -n '1,50p'
 
@@ -83,15 +87,13 @@ RUN shopt -s nullglob \
  && cp -r LICENSE NOTICE THIRD_PARTY_NOTICES.md LICENSES "${PREFIX}/LICENSES/tensorfold/" \
  && cp /src/xgrammar/LICENSE "${PREFIX}/LICENSES/xgrammar-Apache-2.0.txt" \
  && cp /src/xgrammar/NOTICE "${PREFIX}/LICENSES/xgrammar-NOTICE.txt" \
- && patches=(/opt/tf-patches/engine/*.patch) \
- && if [[ "${ERGO_MCG}" != "1" ]]; then patches+=(/opt/tf-patches/engine-mul1/*.patch); fi \
  && { echo "tf_repo=${TF_REPO}"; echo "tf_ref=${TF_REF}"; echo "tf_commit=$(git rev-parse HEAD)"; \
       echo "tf_version=$("${PREFIX}/native/bin/tensorfold-native" --version)"; \
       echo "ergo_codebook=$(if [[ "${ERGO_MCG}" == "1" ]]; then echo mcg; else echo mul1; fi)"; \
       echo "zig=${ZIG_VERSION} cpu=${ZIG_CPU} sm=${SM} optimize=fast strip=${STRIP}"; \
       echo "arch=$(uname -m)"; \
       echo "nvcc=$(nvcc --version | grep -o 'V[0-9][0-9.]*' | head -1)"; echo "xgrammar=${XGRAMMAR_TAG} ${XGRAMMAR_COMMIT}"; \
-      echo "patches=${#patches[@]}"; for p in "${patches[@]}"; do sha256sum "${p}"; done; \
+      cat /opt/tf-patches/applied.sha256; \
     } > "${PREFIX}/BUILD-INFO" \
  && cat "${PREFIX}/BUILD-INFO"
 
@@ -107,6 +109,7 @@ ARG SM=121
 ARG ZIG_VERSION=0.17.0
 ARG PATCHES_HASH=dev
 ARG ERGO_MCG=0
+ARG ERGO_EXTENDED=0
 ARG NCCL_MIN=2.30.0
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libibverbs1 ibverbs-providers rdma-core \
@@ -126,6 +129,7 @@ LABEL tf.patches="${PATCHES_HASH}" \
       tf.engine="zig" \
       tf.model="ergo" \
       tf.codebook="${ERGO_MCG}" \
+      tf.extended="${ERGO_EXTENDED}" \
       tf.ref="${TF_REF}" \
       tf.repo="${TF_REPO}" \
       tf.sm="${SM}" \

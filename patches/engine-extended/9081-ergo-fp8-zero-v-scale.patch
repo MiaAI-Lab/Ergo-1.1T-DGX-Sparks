@@ -1,0 +1,76 @@
+diff --git a/zig/kernels/cuda/kv_fp8.cuh b/zig/kernels/cuda/kv_fp8.cuh
+--- a/zig/kernels/cuda/kv_fp8.cuh
++++ b/zig/kernels/cuda/kv_fp8.cuh
+@@ -3,9 +3,10 @@
+ #include <cuda_fp8.h>
+
+ namespace tf_kv_fp8 {
+-template <int WIDTH, bool FINITE_SCALE = false>
++template <int WIDTH, bool FINITE_SCALE = false, bool MIN_ZERO_V_SCALE = false>
+ __device__ __forceinline__ void quant_row(float x, int d, unsigned char* q, float* s, float* red) {
+     static_assert(WIDTH % 32 == 0 && WIDTH <= 1024, "one whole-warp block owns a row");
++    static_assert(!MIN_ZERO_V_SCALE || FINITE_SCALE, "zero V scale requires the finite scale floor");
+     float amax = fabsf(x);
+ #pragma unroll
+     for (int o = 16; o > 0; o /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+@@ -14,7 +15,14 @@
+     amax = red[0];
+ #pragma unroll
+     for (int w = 1; w < WIDTH / 32; w++) amax = fmaxf(amax, red[w]);
+-    __syncthreads();
++    bool zero_v = false;
++    if constexpr (MIN_ZERO_V_SCALE) {
++        // Reuse the scratch barrier. fmaxf can hide NaNs, and FTZ can hide
++        // subnormals, so only a row of exact signed zeros gets the floor.
++        zero_v = !__syncthreads_or((__float_as_uint(x) & 0x7fffffffu) != 0);
++    } else {
++        __syncthreads();
++    }
+     float inv = amax > 0.0f ? __fdiv_rn(448.0f, amax) : 1.0f;
+     float scale = 1.0f;
+     if constexpr (FINITE_SCALE) {
+@@ -23,7 +31,9 @@
+     }
+     q[d] = __nv_cvt_float_to_fp8(__fmul_rn(x, inv), __NV_SATFINITE, __NV_E4M3);
+     if (d == 0) {
+-        if constexpr (FINITE_SCALE) *s = scale;
++        // A scale of 1 for a zero V can erase tiny neighbours when attention
++        // normalizes by the tile maximum before rounding weights to half.
++        if constexpr (FINITE_SCALE) *s = zero_v ? 0x1p-126f : scale;
+         else *s = amax > 0.0f ? __fdiv_rn(amax, 448.0f) : 1.0f;
+     }
+ }
+diff --git a/zig/kernels/cuda/ergo/glue.cu b/zig/kernels/cuda/ergo/glue.cu
+--- a/zig/kernels/cuda/ergo/glue.cu
++++ b/zig/kernels/cuda/ergo/glue.cu
+@@ -273,7 +273,7 @@
+         const size_t head_idx = ((size_t)slot * kv_cap + (size_t)kv_pos) * n_kv_heads + (size_t)vh;
+
+         const float vv = __bfloat162float(qkv[(size_t)r * qkv_stride + (size_t)(n_qk + vh) * 128 + d]);
+-        tf_kv_fp8::quant_row<128, true>(vv, d, vc + head_idx * 128, vs + head_idx, red);
++        tf_kv_fp8::quant_row<128, true, true>(vv, d, vc + head_idx * 128, vs + head_idx, red);
+     }
+ }
+
+@@ -357,7 +357,7 @@
+
+         const int vcol = (n_heads + n_kv_heads + kh) * 128 + d;
+         const float vv = bf16r((float)qkv_i32[(size_t)r * qkv_stride + vcol] * asc * __ldg(w_sc + vcol));
+-        tf_kv_fp8::quant_row<128, true>(vv, d, vc + head_idx * 128, vs + head_idx, red);
++        tf_kv_fp8::quant_row<128, true, true>(vv, d, vc + head_idx * 128, vs + head_idx, red);
+     }
+ }
+
+@@ -5155,6 +5155,12 @@
+                 float inv = amax > 0.0f ? __fdiv_rn(448.0f, amax) : 1.0f;
+                 float scale = amax > 0.0f ? __fdiv_rn(amax, 448.0f) : 1.0f;
+                 if (scale < 0x1p-126f) { scale = 0x1p-126f; inv = __fdiv_rn(1.0f, scale); }
++                // Match the standalone V store. One warp owns the entire row.
++                if (!is_k && amax == 0.0f) {
++                    const unsigned bits = __float_as_uint(p0.x) | __float_as_uint(p0.y) |
++                                          __float_as_uint(p1.x) | __float_as_uint(p1.y);
++                    if (__all_sync(0xffffffffu, (bits & 0x7fffffffu) == 0)) scale = 0x1p-126f;
++                }
+                 unsigned char* dst_c = (is_k ? kc : vc) + head_idx * 128;
+                 float* dst_s = reinterpret_cast<float*>(is_k ? ks : vs) + head_idx;
+                 uint16_t q0, q1;

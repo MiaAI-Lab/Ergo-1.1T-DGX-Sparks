@@ -1,0 +1,539 @@
+--- a/zig/src/families/ergo/load.zig
++++ b/zig/src/families/ergo/load.zig
+@@ -42,7 +42,8 @@
+         }
+         if (i == a.blocks.items.len) {
+             try a.fill.ensureUnusedCapacity(a.gpa, 1);
+-            try a.blocks.append(a.gpa, try cuda.DeviceBuffer.alloc(a.d, block_bytes));
++            try a.blocks.ensureUnusedCapacity(a.gpa, 1);
++            a.blocks.appendAssumeCapacity(try cuda.DeviceBuffer.alloc(a.d, block_bytes));
+             a.fill.appendAssumeCapacity(0);
+         }
+         const at = a.blocks.items[i].ptr + a.fill.items[i];
+@@ -410,17 +411,92 @@
+     };
+ }
+
++const LayerStage = struct {
++    up_ptrs: []i64,
++    dn_ptrs: []i64,
++    up_k2: []i32,
++    dn_k2: []i32,
++    suh_up: []u16,
++    svh_up: []u16,
++    suh_dn: []u16,
++    svh_dn: []u16,
++    up_seen: usize = 0,
++    dn_seen: usize = 0,
++
++    // All arrays belong to load's temporary arena, including on partial failure.
++    fn init(gpa: std.mem.Allocator, E: usize, H: usize, I: usize, H_dn: usize) !LayerStage {
++        const stage: LayerStage = .{
++            .up_ptrs = try gpa.alloc(i64, E),
++            .dn_ptrs = try gpa.alloc(i64, E),
++            .up_k2 = try gpa.alloc(i32, E),
++            .dn_k2 = try gpa.alloc(i32, E),
++            .suh_up = try gpa.alloc(u16, E * H),
++            .svh_up = try gpa.alloc(u16, E * I),
++            .suh_dn = try gpa.alloc(u16, E * I),
++            .svh_dn = try gpa.alloc(u16, E * H_dn),
++        };
++        @memset(stage.up_ptrs, 0);
++        @memset(stage.dn_ptrs, 0);
++        @memset(stage.up_k2, 0);
++        @memset(stage.dn_k2, 0);
++        return stage;
++    }
++};
++
++// The K5/K6 fast kernel handles are selected once per direction, not per layer.
++fn notePrecision(current: *i32, bits: i32) !void {
++    if (bits != 5 and bits != 6) return;
++    if (current.* != 0 and current.* != bits) return error.MixedKernelPrecision;
++    current.* = bits;
++}
++
++fn validateLayer(L: *const Layer) !void {
++    if (L.wqkv.ptr == 0 or L.wo.ptr == 0 or L.attention_norm == 0 or
++        L.q_norm == 0 or L.k_norm == 0 or L.ffn_norm == 0 or
++        L.post_attention_norm == 0 or L.post_attention_res_scale == 0 or
++        L.post_ffn_norm == 0 or L.post_ffn_res_scale == 0) return error.MissingLayerWeights;
++    if (L.is_moe) {
++        if (L.gate_kernel_t == 0 or L.router_bias == 0 or L.shared_output_norm == 0 or
++            L.shared_up_t.ptr == 0 or L.shared_down_t.ptr == 0 or L.expert_output_norm == 0) return error.MissingMoeWeights;
++    } else if (L.dense_up.ptr == 0 or L.dense_down.ptr == 0) return error.MissingDenseWeights;
++}
++
++fn validateTrellis(tr: anytype, k: usize, n: usize, expert: bool) !void {
++    if (tr.rank != 3 or (tr.dtype != .i16 and tr.dtype != .u16) or
++        k % 16 != 0 or n % 16 != 0 or tr.shape[0] != k / 16 or
++        tr.shape[1] != n / 16 or tr.shape[2] % 8 != 0) return error.BadTrellis;
++    const bits = tr.shape[2] / 8;
++    const supported = if (expert) switch (bits) {
++        4, 5, 6, 8 => true,
++        else => false,
++    } else switch (bits) {
++        6, 8, 10, 12 => true,
++        else => false,
++    };
++    if (!supported or tr.bytes.len != (k / 16) * (n / 16) * bits * 16) return error.BadTrellis;
++}
++
++fn checkVector(t: anytype, comptime dtype: @TypeOf(t.dtype), elements: usize) !void {
++    if (t.dtype != dtype or t.numel() != elements) return error.BadWeightVector;
++}
++
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, model_dir: []const u8, rank: usize, world: usize, opt: LoadOptions) !Weights {
+     const cfg_path = try std.fs.path.join(gpa, &.{ model_dir, "config.json" });
+     defer gpa.free(cfg_path);
+     const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(4 << 20));
+     defer gpa.free(cfg_text);
+     const cfg = try Config.parse(gpa, cfg_text);
++    // compactKv addresses exactly 64 target layers. The local ring has
++    // 512 history rows beyond its 4096-row prefill chunk.
++    if (cfg.num_layers != 64 or cfg.num_dense_blocks > cfg.num_layers or
++        cfg.local_window == 0 or cfg.local_window > 512 or cfg.top_k == 0 or
++        cfg.top_k > cfg.num_experts or cfg.hidden_size == 0 or cfg.vocab_size <= 2000 or
++        cfg.moe_inter == 0 or cfg.num_heads * cfg.head_dim != cfg.hidden_size or
++        cfg.num_kv_heads == 0) return error.UnsupportedErgoLayout;
+     const view = try cfg.rankViewEx(world, wantMoeTp4());
+     const use_q8 = wantDenseQ8();
+
+     const layers = try gpa.alloc(Layer, cfg.num_layers);
+-    errdefer gpa.free(layers);
+     for (layers, 0..) |*L, li| {
+         L.* = .{ .is_local = cfg.isLocalLayer(li), .is_moe = cfg.isMoeLayer(li) };
+     }
+@@ -449,49 +525,13 @@
+     const I = view.local_moe_inter;
+     const exp_base: usize = if (view.moe_tp4) 0 else rank * E;
+
+-    const LayerStage = struct {
+-        up_ptrs: []i64,
+-        dn_ptrs: []i64,
+-        up_k2: []i32,
+-        dn_k2: []i32,
+-        suh_up: []u16,
+-        svh_up: []u16,
+-        suh_dn: []u16,
+-        svh_dn: []u16,
+-        up_seen: usize = 0,
+-        dn_seen: usize = 0,
+-    };
+-    const stages = try gpa.alloc(?LayerStage, cfg.num_layers);
+-    defer {
+-        for (stages) |ms| if (ms) |s| {
+-            gpa.free(s.up_ptrs);
+-            gpa.free(s.dn_ptrs);
+-            gpa.free(s.up_k2);
+-            gpa.free(s.dn_k2);
+-            gpa.free(s.suh_up);
+-            gpa.free(s.svh_up);
+-            gpa.free(s.suh_dn);
+-            gpa.free(s.svh_dn);
+-        };
+-        gpa.free(stages);
+-    }
++    var staging = std.heap.ArenaAllocator.init(gpa);
++    defer staging.deinit();
++    const temp = staging.allocator();
++    const stages = try temp.alloc(?LayerStage, cfg.num_layers);
+     @memset(stages, null);
+     for (0..cfg.num_layers) |li| {
+-        if (!cfg.isMoeLayer(li)) continue;
+-        stages[li] = .{
+-            .up_ptrs = try gpa.alloc(i64, E),
+-            .dn_ptrs = try gpa.alloc(i64, E),
+-            .up_k2 = try gpa.alloc(i32, E),
+-            .dn_k2 = try gpa.alloc(i32, E),
+-            .suh_up = try gpa.alloc(u16, E * H),
+-            .svh_up = try gpa.alloc(u16, E * I),
+-            .suh_dn = try gpa.alloc(u16, E * I),
+-            .svh_dn = try gpa.alloc(u16, E * H_dn),
+-        };
+-        @memset(stages[li].?.up_ptrs, 0);
+-        @memset(stages[li].?.dn_ptrs, 0);
+-        @memset(stages[li].?.up_k2, 0);
+-        @memset(stages[li].?.dn_k2, 0);
++        if (cfg.isMoeLayer(li)) stages[li] = try LayerStage.init(temp, E, H, I, H_dn);
+     }
+
+     var scratch: std.ArrayList(u8) = .empty;
+@@ -534,7 +574,10 @@
+     pf.start();
+     defer pf.deinit();
+     for (0..files.len) |fi| {
+-        var sf = try pf.take(fi);
++        var sf = pf.take(fi) catch |err| {
++            std.log.err("ergo rank {d} failed opening shard {d} ({s}): {s}", .{ rank, fi, std.fs.path.basename(files[fi]), @errorName(err) });
++            return err;
++        };
+         defer {
+             sf.closeCopied(io);
+             pf.release(fi);
+@@ -565,20 +608,21 @@
+             const row_bytes = H * 4;
+             const lo = rank * view.local_vocab * row_bytes;
+             const nbytes = view.local_vocab * row_bytes;
+-            if (t.dtype != .f32 or t.bytes.len < lo + nbytes) return error.BadEmbedding;
++            if (!t.is(.f32, &.{ cfg.vocab_size, H }) or t.bytes.len < lo + nbytes) return error.BadEmbedding;
+             w.tok_emb = try w.arena.upload(t.bytes[lo .. lo + nbytes]);
+         }
+         if (sf.get("norm.weight")) |t| {
++            try checkVector(t, .f32, H);
+             w.norm = try w.arena.upload(t.bytes);
+         }
+         if (sf.get("output.weight")) |t| {
+             const row_bytes = H * 2;
+             const lo = rank * view.local_vocab * row_bytes;
+             const nbytes = view.local_vocab * row_bytes;
+-            if (t.dtype != .bf16 or t.bytes.len < lo + nbytes) return error.BadLmHead;
++            if (!t.is(.bf16, &.{ cfg.vocab_size, H }) or t.bytes.len < lo + nbytes) return error.BadLmHead;
+             w.lm_head = try uploadDense(&w.arena, gpa, &q8_buf, &sc_buf, t.bytes[lo .. lo + nbytes], view.local_vocab, H, use_q8);
+         }
+-        if (try stageExl3Col(gpa, &sf, &lm_stage, "output", H, view.local_vocab, rank * view.local_vocab)) {
++        if (try stageExl3Col(gpa, &sf, &lm_stage, "output", H, view.local_vocab, rank * view.local_vocab, world)) {
+             w.lm_head = try deq.uploadExl3Dense(&w.arena, &lm_stage, use_q8);
+             lm_stage.deinit(gpa);
+         }
+@@ -587,24 +631,41 @@
+         for (0..cfg.num_layers) |li| {
+             const L = &w.layers[li];
+             const ds = &dense_stages[li];
+-            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.attention_norm.weight", .{li}))) |t|
++            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.attention_norm.weight", .{li}))) |t| {
++                try checkVector(t, .f32, H);
+                 L.attention_norm = try w.arena.upload(t.bytes);
+-            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.attention.q_norm.weight", .{li}))) |t|
++            }
++            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.attention.q_norm.weight", .{li}))) |t| {
++                try checkVector(t, .f32, cfg.head_dim);
+                 L.q_norm = try w.arena.upload(t.bytes);
+-            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.attention.k_norm.weight", .{li}))) |t|
++            }
++            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.attention.k_norm.weight", .{li}))) |t| {
++                try checkVector(t, .f32, cfg.head_dim);
+                 L.k_norm = try w.arena.upload(t.bytes);
+-            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_norm.weight", .{li}))) |t|
++            }
++            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_norm.weight", .{li}))) |t| {
++                try checkVector(t, .f32, H);
+                 L.post_attention_norm = try w.arena.upload(t.bytes);
+-            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_residual.scale", .{li}))) |t|
++            }
++            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_residual.scale", .{li}))) |t| {
++                try checkVector(t, .f32, H);
+                 L.post_attention_res_scale = try uploadSphericalCoefs(&w.arena, gpa, &coef_buf, t.bytes);
+-            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.ffn_norm.weight", .{li}))) |t|
++            }
++            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.ffn_norm.weight", .{li}))) |t| {
++                try checkVector(t, .f32, H);
+                 L.ffn_norm = try w.arena.upload(t.bytes);
+-            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_norm.weight", .{li}))) |t|
++            }
++            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_norm.weight", .{li}))) |t| {
++                try checkVector(t, .f32, H);
+                 L.post_ffn_norm = try w.arena.upload(t.bytes);
+-            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_residual.scale", .{li}))) |t|
++            }
++            if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_residual.scale", .{li}))) |t| {
++                try checkVector(t, .f32, H);
+                 L.post_ffn_res_scale = try uploadSphericalCoefs(&w.arena, gpa, &coef_buf, t.bytes);
++            }
+
+             if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv.weight", .{li}))) |t| {
++                if (!t.is(.bf16, &.{ (cfg.num_heads + 2 * cfg.num_kv_heads) * cfg.head_dim, H })) return error.BadDenseWeight;
+                 const q_rows_l = view.n_heads * cfg.head_dim;
+                 const kv_rows_l = view.n_kv_heads * cfg.head_dim;
+                 const row_b = H * 2;
+@@ -626,6 +687,7 @@
+                 }
+             }
+             if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo.weight", .{li}))) |t| {
++                if (!t.is(.bf16, &.{ H, cfg.num_heads * cfg.head_dim })) return error.BadDenseWeight;
+                 const full_cols = cfg.num_heads * cfg.head_dim;
+                 const local_cols = view.n_heads * cfg.head_dim;
+                 try sliceColsBf16(gpa, &scratch, t.bytes, H, full_cols, rank * local_cols, local_cols);
+@@ -634,7 +696,7 @@
+             {
+                 const local_cols = view.n_heads * cfg.head_dim;
+                 const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{li});
+-                if (try stageExl3Row(gpa, &sf, &ds.wo, pfx, local_cols, H, rank * local_cols)) {
++                if (try stageExl3Row(gpa, &sf, &ds.wo, pfx, local_cols, H, rank * local_cols, world)) {
+                     L.wo = try deq.uploadExl3Dense(&w.arena, &ds.wo, use_q8);
+                     ds.wo.deinit(gpa);
+                 }
+@@ -642,62 +704,70 @@
+
+             if (!L.is_moe) {
+                 if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up.weight", .{li}))) |t| {
++                    if (!t.is(.bf16, &.{ cfg.first_dense_inter, H })) return error.BadDenseWeight;
+                     const row_b = H * 2;
+                     const lo = rank * view.dense_inter * row_b;
+                     L.dense_up = try uploadDense(&w.arena, gpa, &q8_buf, &sc_buf, t.bytes[lo .. lo + view.dense_inter * row_b], view.dense_inter, H, use_q8);
+                 }
+                 {
+                     const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{li});
+-                    if (try stageExl3Col(gpa, &sf, &ds.up, pfx, H, view.dense_inter, rank * view.dense_inter)) {
++                    if (try stageExl3Col(gpa, &sf, &ds.up, pfx, H, view.dense_inter, rank * view.dense_inter, world)) {
+                         L.dense_up = try deq.uploadExl3Dense(&w.arena, &ds.up, use_q8);
+                         ds.up.deinit(gpa);
+                     }
+                 }
+                 if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down.weight", .{li}))) |t| {
++                    if (!t.is(.bf16, &.{ H, cfg.first_dense_inter })) return error.BadDenseWeight;
+                     try sliceColsBf16(gpa, &scratch, t.bytes, H, cfg.first_dense_inter, rank * view.dense_inter, view.dense_inter);
+                     L.dense_down = try uploadDense(&w.arena, gpa, &q8_buf, &sc_buf, scratch.items, H, view.dense_inter, use_q8);
+                 }
+                 {
+                     const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{li});
+-                    if (try stageExl3Row(gpa, &sf, &ds.dn, pfx, view.dense_inter, H, rank * view.dense_inter)) {
++                    if (try stageExl3Row(gpa, &sf, &ds.dn, pfx, view.dense_inter, H, rank * view.dense_inter, world)) {
+                         L.dense_down = try deq.uploadExl3Dense(&w.arena, &ds.dn, use_q8);
+                         ds.dn.deinit(gpa);
+                     }
+                 }
+             } else {
+                 if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.gate_kernel", .{li}))) |t| {
++                    if (!t.is(.bf16, &.{ H, cfg.num_experts })) return error.BadDenseWeight;
+                     try transposeBf16(gpa, &scratch, t.bytes, H, cfg.num_experts);
+                     L.gate_kernel_t = try w.arena.upload(scratch.items);
+                 }
+                 if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.router_bias", .{li}))) |t| {
++                    try checkVector(t, .f32, cfg.num_experts);
+                     L.router_bias = try w.arena.upload(t.bytes);
+                 }
+                 if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{li}))) |t| {
++                    if (!t.is(.bf16, &.{ H, cfg.shared_inter })) return error.BadDenseWeight;
+                     try transposeSliceRowsBf16(gpa, &scratch, t.bytes, H, cfg.shared_inter, rank * view.shared_inter, view.shared_inter);
+                     L.shared_up_t = try uploadDense(&w.arena, gpa, &q8_buf, &sc_buf, scratch.items, view.shared_inter, H, use_q8);
+                 }
+                 {
+                     const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{li});
+-                    if (try stageExl3Col(gpa, &sf, &ds.up, pfx, H, view.shared_inter, rank * view.shared_inter)) {
++                    if (try stageExl3Col(gpa, &sf, &ds.up, pfx, H, view.shared_inter, rank * view.shared_inter, world)) {
+                         L.shared_up_t = try deq.uploadExl3Dense(&w.arena, &ds.up, use_q8);
+                         ds.up.deinit(gpa);
+                     }
+                 }
+                 if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{li}))) |t| {
++                    if (!t.is(.bf16, &.{ cfg.shared_inter, H })) return error.BadDenseWeight;
+                     try transposeSliceColsBf16(gpa, &scratch, t.bytes, cfg.shared_inter, H, rank * view.shared_inter, view.shared_inter);
+                     L.shared_down_t = try uploadDense(&w.arena, gpa, &q8_buf, &sc_buf, scratch.items, H, view.shared_inter, use_q8);
+                 }
+                 {
+                     const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{li});
+-                    if (try stageExl3Row(gpa, &sf, &ds.dn, pfx, view.shared_inter, H, rank * view.shared_inter)) {
++                    if (try stageExl3Row(gpa, &sf, &ds.dn, pfx, view.shared_inter, H, rank * view.shared_inter, world)) {
+                         L.shared_down_t = try deq.uploadExl3Dense(&w.arena, &ds.dn, use_q8);
+                         ds.dn.deinit(gpa);
+                     }
+                 }
+                 if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{li}))) |t| {
++                    try checkVector(t, .f32, H);
+                     L.shared_output_norm = try w.arena.upload(t.bytes);
+                 }
+                 if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{li}))) |t| {
++                    try checkVector(t, .f32, cfg.num_experts * H);
+                     if (tp4_hstripe) {
+                         const row_b = H_dn * 4;
+                         try scratch.resize(gpa, E * row_b);
+@@ -720,6 +790,10 @@
+                         if (sf.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.experts.{d}.up_proj.trellis", .{ li, eg }))) |tr| {
+                             const suh = sf.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.experts.{d}.up_proj.suh", .{ li, eg })) orelse return error.MissingSuh;
+                             const svh = sf.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.experts.{d}.up_proj.svh", .{ li, eg })) orelse return error.MissingSvh;
++                            if (st.up_ptrs[el] != 0) return error.DuplicateExpertWeight;
++                            try validateTrellis(tr, H, cfg.moe_inter, true);
++                            try checkVector(suh, .f16, H);
++                            try checkVector(svh, .f16, cfg.moe_inter);
+                             const k2: u32 = @intCast(tr.shape[2] / 8);
+                             if (view.moe_tp4) {
+                                 const kt_total: usize = @intCast(tr.shape[0]);
+@@ -748,6 +822,10 @@
+                         if (sf.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.experts.{d}.down_proj.trellis", .{ li, eg }))) |tr| {
+                             const suh = sf.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.experts.{d}.down_proj.suh", .{ li, eg })) orelse return error.MissingSuh;
+                             const svh = sf.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.experts.{d}.down_proj.svh", .{ li, eg })) orelse return error.MissingSvh;
++                            if (st.dn_ptrs[el] != 0) return error.DuplicateExpertWeight;
++                            try validateTrellis(tr, cfg.moe_inter, H, true);
++                            try checkVector(suh, .f16, cfg.moe_inter);
++                            try checkVector(svh, .f16, H);
+                             const k2: u32 = @intCast(tr.shape[2] / 8);
+                             if (tp4_hstripe) {
+                                 // R37: Unified Hidden-Stripe down_proj sharding (K_full=4096, N_loc=H/4=2048).
+@@ -793,16 +871,15 @@
+     }
+
+     if (w.tok_emb == 0 or w.norm == 0 or w.lm_head.ptr == 0) return error.MissingGlobalWeights;
++    var fast_up: i32 = 0;
++    var fast_dn: i32 = 0;
+     var shared_in_layers: usize = 0;
+     for (0..cfg.num_layers) |li| {
+         const L = &w.layers[li];
+-        if (L.wqkv.ptr == 0 or L.wo.ptr == 0 or L.attention_norm == 0) return error.MissingLayerWeights;
+-        if (!L.is_moe) {
+-            if (L.dense_up.ptr == 0 or L.dense_down.ptr == 0) return error.MissingDenseWeights;
+-        } else {
++        try validateLayer(L);
++        if (L.is_moe) {
+             const st = stages[li].?;
+             if (st.up_seen != E or st.dn_seen != E) return error.MissingExpertWeights;
+-            if (L.gate_kernel_t == 0 or L.shared_up_t.ptr == 0 or L.shared_down_t.ptr == 0 or L.expert_output_norm == 0) return error.MissingMoeWeights;
+             // Verify whether all local experts share identical suh_up (shared_in=1 optimization).
+             var same = true;
+             const s0 = st.suh_up[0..H];
+@@ -819,6 +896,8 @@
+                 if (st.up_k2[el] != u_up) u_up = 0;
+                 if (st.dn_k2[el] != u_dn) u_dn = 0;
+             }
++            try notePrecision(&fast_up, u_up);
++            try notePrecision(&fast_dn, u_dn);
+             L.experts = .{
+                 .up_ptrs = try w.arena.upload(std.mem.sliceAsBytes(st.up_ptrs)),
+                 .dn_ptrs = try w.arena.upload(std.mem.sliceAsBytes(st.dn_ptrs)),
+@@ -905,6 +984,7 @@
+
+     const Slot = struct {
+         state: std.atomic.Value(u8) = .init(0), // 0=empty, 1=ready, 2=err
++        failure: ?anyerror = null,
+         sf: ?core.safetensors.File = null,
+     };
+
+@@ -934,7 +1014,10 @@
+     fn start(pf: *ShardPrefetcher) void {
+         const nw = @min(PREFETCH, pf.files.len);
+         for (0..nw) |wi| {
+-            pf.threads[wi] = std.Thread.spawn(.{}, workerMain, .{ pf, wi }) catch null;
++            pf.threads[wi] = std.Thread.spawn(.{}, workerMain, .{ pf, wi }) catch |err| {
++                std.log.warn("ergo prefetch worker {d} unavailable ({s}), reading synchronously", .{ wi, @errorName(err) });
++                continue;
++            };
+         }
+     }
+
+@@ -958,7 +1041,8 @@
+                 if (pf.stop.load(.acquire)) return;
+                 std.Io.sleep(pf.io, .fromMilliseconds(1), .awake) catch {};
+             }
+-            var sf = core.safetensors.File.open(pf.gpa, pf.io, pf.files[fi]) catch {
++            var sf = core.safetensors.File.open(pf.gpa, pf.io, pf.files[fi]) catch |err| {
++                pf.slots[wi].failure = err;
+                 pf.slots[wi].state.store(2, .release);
+                 return;
+             };
+@@ -1026,7 +1110,7 @@
+                 pf.slots[wi].sf = null;
+                 return sf;
+             }
+-            if (st == 2) return error.ShardPrefetchFailed;
++            if (st == 2) return pf.slots[wi].failure orelse error.ShardPrefetchFailed;
+             std.Io.sleep(pf.io, .fromMilliseconds(1), .awake) catch {};
+         }
+     }
+@@ -1067,9 +1151,12 @@
+     k_full: usize,
+     n_loc: usize,
+     n0: usize,
++    world: usize,
+ ) !bool {
+     var kb: [300]u8 = undefined;
+     if (sf.get(try std.fmt.bufPrint(&kb, "{s}.trellis", .{prefix}))) |tr| {
++        if (st.trellis != null) return error.DuplicateDenseWeight;
++        try validateTrellis(tr, k_full, n_loc * world, false);
+         const kt_tot: usize = @intCast(tr.shape[0]);
+         const nt_tot: usize = @intCast(tr.shape[1]);
+         const tile_bytes: usize = @intCast(tr.shape[2] * 2);
+@@ -1082,18 +1169,19 @@
+             const s_off = kt * row_src + nt0 * tile_bytes;
+             @memcpy(buf[kt * row_dst .. (kt + 1) * row_dst], tr.bytes[s_off .. s_off + row_dst]);
+         }
+-        if (st.trellis) |old| gpa.free(old);
+         st.trellis = buf;
+         st.k2 = @intCast(tr.shape[2] / 8);
+         st.k = k_full;
+         st.n = n_loc;
+     }
+     if (sf.get(try std.fmt.bufPrint(&kb, "{s}.suh", .{prefix}))) |t| {
+-        if (st.suh) |old| gpa.free(old);
++        if (st.suh != null) return error.DuplicateDenseWeight;
++        try checkVector(t, .f16, k_full);
+         st.suh = try gpa.dupe(u8, t.bytes[0 .. k_full * 2]);
+     }
+     if (sf.get(try std.fmt.bufPrint(&kb, "{s}.svh", .{prefix}))) |t| {
+-        if (st.svh) |old| gpa.free(old);
++        if (st.svh != null) return error.DuplicateDenseWeight;
++        try checkVector(t, .f16, n_loc * world);
+         st.svh = try gpa.dupe(u8, t.bytes[n0 * 2 .. (n0 + n_loc) * 2]);
+     }
+     return st.ready();
+@@ -1107,9 +1195,12 @@
+     k_loc: usize,
+     n_full: usize,
+     k0: usize,
++    world: usize,
+ ) !bool {
+     var kb: [300]u8 = undefined;
+     if (sf.get(try std.fmt.bufPrint(&kb, "{s}.trellis", .{prefix}))) |tr| {
++        if (st.trellis != null) return error.DuplicateDenseWeight;
++        try validateTrellis(tr, k_loc * world, n_full, false);
+         const nt_tot: usize = @intCast(tr.shape[1]);
+         const tile_bytes: usize = @intCast(tr.shape[2] * 2);
+         const kt_loc = k_loc / 16;
+@@ -1117,18 +1208,19 @@
+         const row_b = nt_tot * tile_bytes;
+         const lo = kt0 * row_b;
+         const len = kt_loc * row_b;
+-        if (st.trellis) |old| gpa.free(old);
+         st.trellis = try gpa.dupe(u8, tr.bytes[lo .. lo + len]);
+         st.k2 = @intCast(tr.shape[2] / 8);
+         st.k = k_loc;
+         st.n = n_full;
+     }
+     if (sf.get(try std.fmt.bufPrint(&kb, "{s}.suh", .{prefix}))) |t| {
+-        if (st.suh) |old| gpa.free(old);
++        if (st.suh != null) return error.DuplicateDenseWeight;
++        try checkVector(t, .f16, k_loc * world);
+         st.suh = try gpa.dupe(u8, t.bytes[k0 * 2 .. (k0 + k_loc) * 2]);
+     }
+     if (sf.get(try std.fmt.bufPrint(&kb, "{s}.svh", .{prefix}))) |t| {
+-        if (st.svh) |old| gpa.free(old);
++        if (st.svh != null) return error.DuplicateDenseWeight;
++        try checkVector(t, .f16, n_full);
+         st.svh = try gpa.dupe(u8, t.bytes[0 .. n_full * 2]);
+     }
+     return st.ready();
+@@ -1152,6 +1244,8 @@
+     const k0 = q_full + rank * kv_loc;
+     const v0 = q_full + kv_full + rank * kv_loc;
+     if (sf.get(try std.fmt.bufPrint(&kb, "{s}.trellis", .{prefix}))) |tr| {
++        if (st.trellis != null) return error.DuplicateDenseWeight;
++        try validateTrellis(tr, k_full, q_full + 2 * kv_full, false);
+         const kt_tot: usize = @intCast(tr.shape[0]);
+         const nt_tot: usize = @intCast(tr.shape[1]);
+         const tile_bytes: usize = @intCast(tr.shape[2] * 2);
+@@ -1170,22 +1264,23 @@
+             @memcpy(buf[db + q_b .. db + q_b + kv_b], tr.bytes[sk .. sk + kv_b]);
+             @memcpy(buf[db + q_b + kv_b .. db + row_dst], tr.bytes[sv .. sv + kv_b]);
+         }
+-        if (st.trellis) |old| gpa.free(old);
+         st.trellis = buf;
+         st.k2 = @intCast(tr.shape[2] / 8);
+         st.k = k_full;
+         st.n = n_loc;
+     }
+     if (sf.get(try std.fmt.bufPrint(&kb, "{s}.suh", .{prefix}))) |t| {
+-        if (st.suh) |old| gpa.free(old);
++        if (st.suh != null) return error.DuplicateDenseWeight;
++        try checkVector(t, .f16, k_full);
+         st.suh = try gpa.dupe(u8, t.bytes[0 .. k_full * 2]);
+     }
+     if (sf.get(try std.fmt.bufPrint(&kb, "{s}.svh", .{prefix}))) |t| {
++        if (st.svh != null) return error.DuplicateDenseWeight;
++        try checkVector(t, .f16, q_full + 2 * kv_full);
+         const buf = try gpa.alloc(u8, n_loc * 2);
+         @memcpy(buf[0 .. q_loc * 2], t.bytes[q0 * 2 .. (q0 + q_loc) * 2]);
+         @memcpy(buf[q_loc * 2 .. (q_loc + kv_loc) * 2], t.bytes[k0 * 2 .. (k0 + kv_loc) * 2]);
+         @memcpy(buf[(q_loc + kv_loc) * 2 .. n_loc * 2], t.bytes[v0 * 2 .. (v0 + kv_loc) * 2]);
+-        if (st.svh) |old| gpa.free(old);
+         st.svh = buf;
+     }
+     return st.ready();

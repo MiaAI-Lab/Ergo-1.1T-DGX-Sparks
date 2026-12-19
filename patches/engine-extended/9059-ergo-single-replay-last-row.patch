@@ -1,0 +1,42 @@
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -998,19 +998,25 @@
+         const ids = s.prompt();
+         const at = lane.filled;
+         const cap: usize = if (max_rows > 0) @min(fwd.MAX_ROWS, @as(usize, max_rows)) else fwd.MAX_ROWS;
+-        const n = @min(cap, ids.len - at);
++        const greedy = s.sampling == null or s.sampling.?.temperature <= 0;
++        // A full hot replay always computes the final row on the decode path.
++        // Use the same path on its first fill, even for a chunked prompt. The
++        // single-row profile is admitted only without a DSpark instance.
++        const align_final = l.single_replay and l.prefixes.enabled and ids.len > 32 and
++            greedy and s.grammar == null and prefix.eligible(s);
++        const remaining = ids.len - at;
++        const n = @min(cap, if (align_final and remaining > 1) remaining - 1 else remaining);
+         var toks: [fwd.MAX_ROWS]i64 = undefined;
+         for (0..n) |j| toks[j] = ids[at + j];
+         const last = at + n == ids.len;
+-        const greedy = s.sampling == null or s.sampling.?.temperature <= 0;
+         const head_mode: fwd.HeadMode = if (!last) .none else if (greedy) .argmax else .logits_bf16;
+         const rule: ?cuda.sample.Rule = if (last and !greedy) cuda.sample.rule(s.sampling.?) else null;
+         const meta: i32 = @intCast(ids.len - 1);
+         const masked = last and s.grammar != null;
+-        // Only the first call after a physical cache hit may use the decode graph.
+-        // A cold 4097-row prompt or a multi-row suffix can also end in one row.
+-        const single = l.single_replay and l.prefixes.enabled and s.cached > 0 and
++        // Only count a replay when exactly one row remained at admission.
++        const replay = l.single_replay and l.prefixes.enabled and s.cached > 0 and
+             at == s.cached and n == 1 and last;
++        const single = replay or (align_final and n == 1 and last);
+         const launch = if (single)
+             l.e.promptSingle(lane.slot, at, toks[0], masked, rule)
+         else if (masked)
+@@ -1029,7 +1035,7 @@
+                 return err;
+             };
+         }
+-        if (single) {
++        if (replay) {
+             l.single_replays +%= 1;
+             if (l.single_replays == 1 or l.single_replays % 64 == 0)
+                 std.log.info("ergo idle prefix single_replays={d}", .{l.single_replays});

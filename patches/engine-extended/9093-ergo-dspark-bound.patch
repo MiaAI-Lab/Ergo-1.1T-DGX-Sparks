@@ -1,0 +1,13 @@
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -430,7 +430,9 @@
+                                 if (av > am) am = av;
+                             }
+                             const sc: f32 = if (am > 0.0) am / 127.0 else 1.0;
+-                            const inv: f32 = 1.0 / sc;
++                            // Match uploadDense exactly. A second rounding via
++                            // 1/sc can shrink half-step codes and break the bound.
++                            const inv: f32 = if (am > 0.0) 127.0 / am else 0.0;
+                             var s2: f32 = 0.0;
+                             for (0..MARKOV_RANK) |c| {
+                                 const fv: f32 = @bitCast(@as(u32, bf_all[base + c]) << 16);

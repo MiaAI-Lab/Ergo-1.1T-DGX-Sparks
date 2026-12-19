@@ -1,0 +1,190 @@
+--- a/zig/src/core/lane_host_load.zig
++++ b/zig/src/core/lane_host_load.zig
+@@ -230,9 +230,13 @@
+     }
+     // These sources are installed before the host starts. Never traverse a
+     // mutable cache or query a GPU while serving a health request.
+-    var phases: ledger.Phases = .{ .retention_disabled = h.cache == null and h.page_disk == null and
+-        h.idle_flush == null and h.fsr == null and h.learner == null and
+-        !h.info_.idle_prefix and !h.info_.prompt_cache };
++    const fixed = h.cache == null and h.page_disk == null and h.fsr == null and h.learner == null and !h.info_.prompt_cache;
++    var phases: ledger.Phases = .{ .retention_disabled = fixed and h.idle_flush == null and !h.info_.idle_prefix };
++    if (fixed and h.info_.idle_prefix) {
++        if (h.idle_flush) |flush| {
++            if (flush.census) |census| phases.idle = census.read();
++        }
++    }
+     const window = h.rounds == null and h.capacity != null and h.capacity.?.mode == .window;
+     const left = filling(h, if (window) &phases else null);
+     return .{
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -84,8 +84,46 @@
+ pub const RoundObserver = struct { ptr: *anyopaque, done: *const fn (*anyopaque, []const []const u32) void };
+
+ pub const Backend = struct {
++    /// A single engine thread publishes the idle index after each mutation.
++    /// The host never traverses it. Atomic payloads keep overlapping reads
++    /// data-race free, and a changing epoch discards just this observation.
++    pub const IdleCensus = struct {
++        pub const Snapshot = struct { active: u32, states: u32, positions: u64, invalidations: u64 };
++        sequence: std.atomic.Value(u64) = .init(0),
++        active: std.atomic.Value(u32) = .init(0),
++        states: std.atomic.Value(u32) = .init(0),
++        positions: std.atomic.Value(u64) = .init(0),
++        invalidations: std.atomic.Value(u64) = .init(0),
++        valid: std.atomic.Value(bool) = .init(true),
++
++        pub fn store(c: *IdleCensus, next: ?Snapshot) void {
++            const seq = c.sequence.load(.seq_cst);
++            c.sequence.store(seq +% 1, .seq_cst);
++            c.valid.store(next != null, .seq_cst);
++            if (next) |s| {
++                c.active.store(s.active, .seq_cst);
++                c.states.store(s.states, .seq_cst);
++                c.positions.store(s.positions, .seq_cst);
++                c.invalidations.store(s.invalidations, .seq_cst);
++            }
++            c.sequence.store(seq +% 2, .seq_cst);
++        }
++
++        pub fn read(c: *const IdleCensus) ?Snapshot {
++            const seq = c.sequence.load(.seq_cst);
++            if (seq & 1 != 0 or !c.valid.load(.seq_cst)) return null;
++            const snapshot: Snapshot = .{
++                .active = c.active.load(.seq_cst),
++                .states = c.states.load(.seq_cst),
++                .positions = c.positions.load(.seq_cst),
++                .invalidations = c.invalidations.load(.seq_cst),
++            };
++            return if (seq == c.sequence.load(.seq_cst)) snapshot else null;
++        }
++    };
+     pub const IdleFlush = struct {
+         ctx: *anyopaque,
++        census: ?*const IdleCensus = null,
+         run: *const fn (*anyopaque, u32, *u32, *u64) void,
+     };
+     idle_flush: ?IdleFlush = null,
+--- a/zig/src/core/load_ledger.zig
++++ b/zig/src/core/load_ledger.zig
+@@ -15,6 +15,7 @@
+ /// reader has retained a lane. Progress counts foreground prompt positions.
+ pub const Phases = struct {
+     retention_disabled: bool = false,
++    idle: ?@import("lanes").backend.Backend.IdleCensus.Snapshot = null,
+     prefilling: u32 = 0,
+     decoding: u32 = 0,
+     paused: u32 = 0,
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -128,6 +128,8 @@
+     free: u32,
+     failed: std.atomic.Value(bool) = .init(false),
+     prefixes: prefix.Cache = .{},
++    prefix_census: be.Backend.IdleCensus = .{},
++    prefix_invalidations: u64 = 0,
+     structured: bool = false,
+     single_replay: bool = false,
+     single_replays: u64 = 0,
+@@ -282,6 +284,24 @@
+     fn flushPrefix(p: *anyopaque, retain: u32, dropped: *u32, bytes: *u64) void {
+         const l = of(p);
+         l.prefixes.flush(l.gpa, retain, dropped, bytes);
++        l.prefix_invalidations +|= dropped.*;
++        l.publishPrefix();
++    }
++
++    // Linearize on the lane owner. Readers never touch live token slices.
++    fn publishPrefix(l: *Lanes) void {
++        if (!l.prefixes.enabled) return;
++        var states: u32 = 0;
++        var positions: u64 = 0;
++        var idle = l.free;
++        while (idle != 0) : (idle &= idle - 1) {
++            const n = l.prefixes.entries[@ctz(idle)].ids.len;
++            if (n != 0) {
++                states += 1;
++                positions += n;
++            }
++        }
++        l.prefix_census.store(.{ .active = @intCast(l.lanes.count()), .states = states, .positions = positions, .invalidations = l.prefix_invalidations });
+     }
+
+     const plain_table: be.Backend.VTable = .{
+@@ -328,7 +348,7 @@
+         const structured = if (hint) &structured_hint else &structured_table;
+         return .{
+             .ptr = l,
+-            .idle_flush = if (l.prefixes.enabled) .{ .ctx = l, .run = flushPrefix } else null,
++            .idle_flush = if (l.prefixes.enabled) .{ .ctx = l, .run = flushPrefix, .census = &l.prefix_census } else null,
+             .first_before_draft = true,
+             .lazy_tree = true,
+             .isolate_grammar_errors = l.structured,
+@@ -949,8 +969,20 @@
+                 false;
+             // Only an attempted restore rejected by a peer is a fallback.
+             if (pick.serial != 0 and !restored) s.reuse_failed = true;
++            if (l.prefixes.enabled and s.isCancelled()) {
++                l.lanes.removeByPtr(gop.key_ptr);
++                l.prefixes.cancelPick(l.gpa, pick, restored);
++                if (pick.serial != 0) {
++                    if (l.prefixes.entries[pick.slot].ids.len == 0) l.prefix_invalidations +|= 1;
++                    l.publishPrefix();
++                }
++                return error.Cancelled;
++            }
++            const occupied = l.prefixes.enabled and l.prefixes.entries[pick.slot].ids.len != 0;
+             const hit = l.prefixes.commit(l.gpa, pick, ids.len, restored);
++            if (occupied and hit.at == 0) l.prefix_invalidations +|= 1;
+             l.free &= ~(@as(u32, 1) << @intCast(hit.slot));
++            l.publishPrefix();
+             s.cached = @intCast(hit.at);
+             s.fill_at.store(s.cached, .monotonic);
+             gop.value_ptr.* = .{ .slot = hit.slot, .filled = hit.at, .progress = .{ .highest = hit.highest } };
+@@ -1077,6 +1109,7 @@
+     // Never retry the same batch or serve previously staged candidates.
+     fn poison(l: *Lanes, err: anyerror) void {
+         if (l.failed.swap(true, .acq_rel)) return;
++        l.prefix_census.store(null);
+         l.prefixes.disable(l.gpa);
+         l.draft_pending = false;
+         l.draft_batch_n = 0;
+@@ -2218,6 +2251,7 @@
+         if (s.grammar != null) l.e.discardMasked(kv.value.slot);
+         l.prefixes.save(l.gpa, kv.value.slot, kv.value.filled, kv.value.progress, s);
+         l.free |= @as(u32, 1) << @intCast(kv.value.slot);
++        l.publishPrefix();
+     }
+ };
+
+--- a/zig/src/families/ergo/slot_prefix.zig
++++ b/zig/src/families/ergo/slot_prefix.zig
+@@ -178,6 +178,27 @@
+         return best;
+     }
+
++    // A successful TP restore consumes the ticket and replaces local rows.
++    // If the claimant is cancelled during the collective, only the OLD prompt
++    // is proven. Neither the old generated suffix nor the new input is valid.
++    pub fn cancelPick(c: *Cache, a: Allocator, h: Hit, restored: bool) void {
++        if (h.serial == 0) return;
++        const e = &c.entries[h.slot];
++        if (!restored) {
++            c.stats.stale +|= 1;
++            e.clear(a);
++            return;
++        }
++        const old = a.dupe(u32, e.ids[0..h.restore_end]) catch {
++            std.log.warn("Ergo cancelled restore could not retain old prompt", .{});
++            e.clear(a);
++            return;
++        };
++        const stamp = e.stamp;
++        e.clear(a);
++        e.* = .{ .ids = old, .prompt_len = old.len, .highest = h.highest, .stamp = stamp };
++    }
++
+     pub fn commit(c: *Cache, a: Allocator, h: Hit, n: usize, restored: bool) Hit {
+         if (!c.enabled) return h;
+         const stale = h.serial != 0 and !restored;

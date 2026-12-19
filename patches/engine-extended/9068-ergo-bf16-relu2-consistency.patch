@@ -1,0 +1,71 @@
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -827,8 +827,10 @@
+                 const half* sup = reinterpret_cast<const half*>(&su);
+ #pragma unroll
+                 for (int j = 0; j < 4; ++j) {
+-                    const float u = v[j] * HAD_SCALE * __half2float(svp[j]);
+-                    const float act = u > 0.f ? (u * u) : 0.f;
++                    // Preserve grouped ReLU2 rounding before the down transform.
++                    const float u_bf = __bfloat162float(__float2bfloat16_rn(v[j] * HAD_SCALE * __half2float(svp[j])));
++                    const float rr = fmaxf(u_bf, 0.0f);
++                    const float act = __bfloat162float(__float2bfloat16_rn(rr * rr));
+                     v[j] = act * __half2float(sup[j]);
+                 }
+                 fwht128(v, lane);
+@@ -1378,8 +1380,10 @@
+             const float hs = HAD_SCALE * xsc;
+ #pragma unroll
+             for (int j = 0; j < 4; ++j) {
+-                const float u = v[j] * hs * svf[j];
+-                const float act = u > 0.0f ? (u * u) : 0.0f;
++                // Preserve grouped ReLU2 rounding before the down transform.
++                const float u_bf = __bfloat162float(__float2bfloat16_rn(v[j] * hs * svf[j]));
++                const float rr = fmaxf(u_bf, 0.0f);
++                const float act = __bfloat162float(__float2bfloat16_rn(rr * rr));
+                 v[j] = act * suf[j];
+             }
+             fwht128(v, lane);
+@@ -5022,9 +5026,11 @@
+         tf_exl3::fwht128(sum, lane);
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+-            float u_val = sum[j] * tf_exl3::HAD_SCALE * __half2float(svp[j]);
+-            u_val = u_val > 0.0f ? u_val * u_val : 0.0f;
+-            sum[j] = u_val * __half2float(sup[j]);
++            // Match grouped ReLU2 at the projection and activation BF16 boundaries.
++            const float u_bf = __bfloat162float(__float2bfloat16_rn(sum[j] * tf_exl3::HAD_SCALE * __half2float(svp[j])));
++            const float rr = fmaxf(u_bf, 0.0f);
++            const float act = __bfloat162float(__float2bfloat16_rn(rr * rr));
++            sum[j] = act * __half2float(sup[j]);
+         }
+         tf_exl3::fwht128(sum, lane);
+         half2 o0 = __floats2half2_rn(sum[0] * tf_exl3::HAD_SCALE, sum[1] * tf_exl3::HAD_SCALE);
+@@ -5206,9 +5212,11 @@
+             tf_exl3::fwht128(v, lane);
+ #pragma unroll
+             for (int j = 0; j < 4; ++j) {
+-                float u_val = v[j] * tf_exl3::HAD_SCALE * svf[j];
+-                u_val = u_val > 0.0f ? u_val * u_val : 0.0f;
+-                v[j] = u_val * suf[j];
++                // Match grouped ReLU2 at the projection and activation BF16 boundaries.
++                const float u_bf = __bfloat162float(__float2bfloat16_rn(v[j] * tf_exl3::HAD_SCALE * svf[j]));
++                const float rr = fmaxf(u_bf, 0.0f);
++                const float act = __bfloat162float(__float2bfloat16_rn(rr * rr));
++                v[j] = act * suf[j];
+             }
+             tf_exl3::fwht128(v, lane);
+             half2 o0 = __floats2half2_rn(v[0] * tf_exl3::HAD_SCALE, v[1] * tf_exl3::HAD_SCALE);
+@@ -6691,8 +6699,10 @@
+             fwht128(v, lane);
+ #pragma unroll
+             for (int j = 0; j < 4; ++j) {
+-                const float u = v[j] * hs * svf[j];
+-                const float act = u > 0.0f ? (u * u) : 0.0f;
++                // Preserve grouped ReLU2 rounding before the down transform.
++                const float u_bf = __bfloat162float(__float2bfloat16_rn(v[j] * hs * svf[j]));
++                const float rr = fmaxf(u_bf, 0.0f);
++                const float act = __bfloat162float(__float2bfloat16_rn(rr * rr));
+                 v[j] = act * suf[j];
+             }
+             fwht128(v, lane);

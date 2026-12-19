@@ -1,0 +1,250 @@
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -8,6 +8,7 @@
+ const tp = @import("tp");
+ const config = @import("config.zig");
+ const fwd = @import("forward.zig");
++const prefix = @import("slot_prefix.zig");
+ const dspark = @import("dspark.zig");
+ const engine = @import("engine.zig");
+ const be = lanes.backend;
+@@ -60,6 +61,7 @@
+ };
+
+ const Lane = struct {
++    progress: prefix.Progress = .{},
+     slot: u32,
+     filled: usize = 0,
+     first_handle: u64 = 0,
+@@ -118,6 +120,7 @@
+     e: *Engine,
+     lanes: std.AutoHashMapUnmanaged(*lanes.Stream, Lane) = .empty,
+     free: u32,
++    prefixes: prefix.Cache = .{},
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+     costs: [max_window]lanes.config.Cost = undefined,
+@@ -937,9 +940,11 @@
+                 l.lanes.removeByPtr(gop.key_ptr);
+                 return error.NoFreeSlot;
+             }
+-            const slot: u32 = @ctz(l.free);
+-            l.free &= ~(@as(u32, 1) << @intCast(slot));
+-            gop.value_ptr.* = .{ .slot = slot, .filled = 0 };
++            const hit = l.prefixes.claim(l.gpa, l.free, s, ids);
++            l.free &= ~(@as(u32, 1) << @intCast(hit.slot));
++            s.cached = @intCast(hit.at);
++            s.fill_at.store(s.cached, .monotonic);
++            gop.value_ptr.* = .{ .slot = hit.slot, .filled = hit.at, .progress = .{ .highest = hit.highest } };
+         }
+         gop.value_ptr.nheld = 0;
+         return gop.value_ptr;
+@@ -958,7 +963,9 @@
+         const head_mode: fwd.HeadMode = if (!last) .none else if (greedy) .argmax else .logits_bf16;
+         const rule: ?cuda.sample.Rule = if (last and !greedy) cuda.sample.rule(s.sampling.?) else null;
+         const meta: i32 = @intCast(ids.len - 1);
++        errdefer l.prefixes.disable(l.gpa);
+         try l.e.promptChunk(lane.slot, at, toks[0..n], head_mode, rule, meta);
++        lane.progress.verified(at + n, 0);
+         if (last) {
+             const tok: u32 = if (greedy) @intCast(l.e.ids[0]) else l.e.sampled[0];
+             lane.first_handle = l.take(tok);
+@@ -1017,12 +1024,14 @@
+     }
+
+     fn flushPendingRelocs(l: *Lanes) !void {
++        errdefer l.prefixes.disable(l.gpa);
+         var relocs: [32]fwd.KvReloc = undefined;
+         const nr = l.collectPendingRelocs(&relocs);
+         if (nr > 0) try l.e.compactKv(relocs[0..nr]);
+     }
+
+     fn ensureDraftSynced(l: *Lanes) !void {
++        errdefer l.prefixes.disable(l.gpa);
+         if (!l.draft_pending) return;
+         l.draft_pending = false;
+         const n = l.draft_batch_n;
+@@ -1109,6 +1118,7 @@
+
+     fn verifyFn(p: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+         const l = of(p);
++        errdefer l.prefixes.disable(l.gpa);
+         try l.ensureDraftSynced();
+         try l.flushPendingRelocs();
+         var rows: [fwd.MAX_DECODE_ROWS]fwd.Row = undefined;
+@@ -1220,6 +1230,7 @@
+             const nr = w.rows();
+             const n_drafts = nr - 1;
+             lane.last_granted = @intCast(n_drafts);
++            lane.progress.verified(@intCast(w.positions[0] - 1), nr);
+             lane.has_verified = true;
+             for (0..nr) |r| {
+                 o.sampled[r] = if (all_greedy)
+@@ -1852,6 +1863,7 @@
+
+     fn draftFn(p: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+         const l = of(p);
++        errdefer l.prefixes.disable(l.gpa);
+         const dr = l.e.dr orelse return;
+         try l.ensureDraftSynced();
+         // Record any tree path compactions from finalized outcomes BEFORE launching async draft!
+@@ -1960,6 +1972,7 @@
+             if (b.req_k > max_req) max_req = b.req_k;
+         }
+         const K = try l.e.draftAsync(toks[0..batch.len], pos0[0..batch.len], sl[0..batch.len], smeta[0..batch.len], max_req, true, true, relocs);
++        for (batch) |b| b.lane.progress.drafted(b.pos0, K);
+         if (l.r24_log) {
+             const kb: usize = dspark.kBucketOf(K);
+             l.sh_k_cnt[kb] += 1;
+@@ -2003,8 +2016,9 @@
+
+     fn releaseFn(p: *anyopaque, s: *lanes.Stream) void {
+         const l = of(p);
+-        l.ensureDraftSynced() catch {};
++        l.ensureDraftSynced() catch l.prefixes.disable(l.gpa);
+         const kv = l.lanes.fetchRemove(s) orelse return;
++        l.prefixes.save(l.gpa, kv.value.slot, kv.value.filled, kv.value.progress, s);
+         l.free |= @as(u32, 1) << @intCast(kv.value.slot);
+     }
+ };
+@@ -2087,6 +2101,13 @@
+             .io = io,
+             .e = e,
+             .free = if (su.slots == 32) ~@as(u32, 0) else (@as(u32, 1) << @intCast(su.slots)) - 1,
++            .prefixes = .{
++                .enabled = std.mem.eql(u8, envGet("TF_ERGO_PREFIX_REUSE") orelse "", "1"),
++                .local_ring = fwd.LOCAL_RING,
++                .local_window = e.w.cfg.local_window,
++                .draft_ring = if (e.dr) |dr| dr.ring else 0,
++                .draft_window = if (e.dr) |dr| dr.window else 0,
++            },
+             .conf_log = (envGet("TF_ERGO_CONF_LOG") != null),
+             .conf_cal = envBoolDefault("TF_ERGO_CONF_CAL", false),
+             .conf_cal_greedy = envBoolDefault("TF_ERGO_CONF_CAL_GREEDY", false),
+@@ -2205,6 +2226,7 @@
+             ss.plan.send(&.{ @backingInt(engine.Op.stop), 0 }) catch {};
+         }
+     }
++    own.l.prefixes.deinit(own.gpa);
+     own.l.lanes.deinit(own.gpa);
+     own.e.deinit();
+     if (own.session) |ss| {
+--- /dev/null
++++ b/zig/src/families/ergo/slot_prefix.zig
+@@ -0,0 +1,116 @@
++//! Rank 0 indexes idle *physical* slots. The KV never moves. Only opt in on
++//! a server whose entire request population belongs to one trust domain.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++
++pub const Progress = struct {
++    confirmed: usize = 0,
++    highest: usize = 0, // exclusive, includes speculative writes across reuses
++
++    pub fn verified(p: *Progress, base: usize, rows: usize) void {
++        // The preceding path has been compacted. The current tree hasn't.
++        p.confirmed = base;
++        p.drafted(base, rows);
++    }
++
++    pub fn drafted(p: *Progress, base: usize, rows: usize) void {
++        p.highest = @max(p.highest, base + rows);
++    }
++};
++
++const Entry = struct {
++    ids: []u32 = &.{},
++    prompt_len: usize = 0,
++    highest: usize = 0,
++    stamp: u64 = 0,
++
++    fn clear(entry: *Entry, a: Allocator) void {
++        if (entry.ids.len != 0) {
++            std.crypto.secureZero(u32, entry.ids);
++            a.free(entry.ids);
++        }
++        entry.* = .{};
++    }
++};
++
++const Hit = struct { slot: u32, at: usize = 0, highest: usize = 0 };
++
++fn eligible(s: anytype) bool {
++    return s.key.len == 0 and s.cache_salt == null and
++        s.images.len == 0 and s.audios.len == 0 and
++        !s.memory_active and !s.untaught and !s.promptOnly() and
++        s.prompt_logprobs == null and s.reuse.saved == null and s.reuse.at == 0 and
++        s.reuse.hook == null and s.reuse.marks.len == 0;
++}
++
++fn intact(highest: usize, at: usize, ring: usize, window: usize) bool {
++    if (ring == 0 and window == 0) return true; // no drafter
++    // The oldest row the new suffix can attend to must still be resident.
++    return ring >= window and (highest -| ring) <= (at -| window);
++}
++
++pub const Cache = struct {
++    enabled: bool = false,
++    entries: [32]Entry = @splat(.{}),
++    tick: u64 = 0,
++    local_ring: usize = 4608,
++    local_window: usize = 512,
++    draft_ring: usize = 70656,
++    draft_window: usize = 65536,
++
++    pub fn deinit(c: *Cache, a: Allocator) void {
++        for (&c.entries) |*entry| entry.clear(a);
++        c.enabled = false;
++    }
++
++    pub fn disable(c: *Cache, a: Allocator) void {
++        if (!c.enabled) return;
++        c.deinit(a);
++        std.log.warn("Ergo prefix reuse disabled after backend error until restart", .{});
++    }
++
++    fn match(c: *const Cache, entry: *const Entry, ids: []const u32) usize {
++        // Re-evaluate the final row even on exact replay, including sampling.
++        const end = @min(entry.ids.len, ids.len - 1);
++        const min_match = @max(@as(usize, 32), entry.prompt_len -| 32);
++        if (end < min_match) return 0;
++        var at: usize = 0;
++        while (at < end and entry.ids[at] == ids[at]) : (at += 1) {}
++        if (at < min_match) return 0;
++        if (!intact(entry.highest, at, c.local_ring, c.local_window)) return 0;
++        if (!intact(entry.highest, at, c.draft_ring, c.draft_window)) return 0;
++        return at;
++    }
++
++    // Caller has already validated free != 0 and a nonempty prompt.
++    pub fn claim(c: *Cache, a: Allocator, free: u32, s: anytype, ids: []const u32) Hit {
++        var hit = Hit{ .slot = @ctz(free) };
++        if (!c.enabled) return hit;
++        const reuse = eligible(s);
++        var mask = free;
++        while (mask != 0) : (mask &= mask - 1) {
++            const slot: u32 = @ctz(mask);
++            const entry = &c.entries[slot];
++            const at = if (reuse) c.match(entry, ids) else 0;
++            // Prefer an empty or least recently released slot on a cold miss.
++            if (at > hit.at or (hit.at == 0 and entry.stamp < c.entries[hit.slot].stamp)) {
++                hit = .{ .slot = slot, .at = at, .highest = if (at > 0) entry.highest else 0 };
++            }
++        }
++        c.entries[hit.slot].clear(a);
++        return hit;
++    }
++
++    pub fn save(c: *Cache, a: Allocator, slot: u32, filled: usize, p: Progress, s: anytype) void {
++        if (!c.enabled or !s.finished or (s.reason != .stop and s.reason != .length)) return;
++        if (!eligible(s) or filled != s.prompt().len) return;
++        const n: usize = @intCast(@min(p.confirmed, s.cache_len, s.context.items.len));
++        if (n < @max(filled, 32)) return;
++        const ids = a.dupe(u32, s.context.items[0..n]) catch {
++            std.log.warn("Ergo prefix metadata allocation failed, skipping retention", .{});
++            return;
++        };
++        c.tick += 1;
++        c.entries[slot] = .{ .ids = ids, .prompt_len = filled, .highest = p.highest, .stamp = c.tick };
++    }
++};

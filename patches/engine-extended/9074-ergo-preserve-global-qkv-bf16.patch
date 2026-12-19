@@ -1,0 +1,122 @@
+--- /dev/null
++++ b/zig/src/families/ergo/projection_policy.zig
+@@ -0,0 +1,30 @@
++//! Preserve the dequantized BF16 weights of full-context QKV projections.
++//! Local QKV, output projection, expert and drafter weights retain their policy.
++pub fn useQ8(dense_q8: bool, local: bool) bool {
++    return dense_q8 and local;
++}
++
++pub const Counts = struct {
++    global_bf16: usize = 0,
++    local_bf16: usize = 0,
++    local_q8: usize = 0,
++};
++
++/// Check the materialized pointers, not only the requested precision.
++pub fn inspect(layers: anytype, dense_q8: bool) !Counts {
++    var out: Counts = .{};
++    for (layers) |*layer| {
++        const m = layer.wqkv;
++        if (m.ptr == 0 or m.is_q4 or m.is_q8_packed or m.is_q4_packed or
++            m.is_q8 != useQ8(dense_q8, layer.is_local) or
++            m.is_q8 != (m.scale != 0)) return error.BadErgoProjection;
++        if (!layer.is_local) {
++            out.global_bf16 += 1;
++        } else if (m.is_q8) {
++            out.local_q8 += 1;
++        } else {
++            out.local_bf16 += 1;
++        }
++    }
++    return out;
++}
+--- /dev/null
++++ b/zig/src/families/ergo/precision_test.zig
+@@ -0,0 +1,38 @@
++const t = @import("std").testing;
++const p = @import("projection_policy.zig");
++const Mat = struct { is_q8: bool, is_q4: bool = false, is_q4_packed: bool = false, is_q8_packed: bool = false, scale: u64, ptr: u64 = 2048 };
++const Layer = struct { is_local: bool, wqkv: Mat };
++
++test "all global QKV projections keep BF16 and all local projections follow dense mode" {
++    var lanes: [64]Layer = undefined;
++    for (&lanes, 0..) |*l, i| {
++        const local = (i + 1) % 4 != 0;
++        const want = p.useQ8(true, local);
++        try t.expectEqual(local, want);
++        try t.expect(!p.useQ8(false, local));
++        l.* = .{ .is_local = local, .wqkv = .{ .is_q8 = want, .scale = if (want) 1024 else 0 } };
++    }
++    const d = try p.inspect(&lanes, true);
++    try t.expectEqual(@as(usize, 16), d.global_bf16);
++    try t.expectEqual(@as(usize, 48), d.local_q8);
++    try t.expectEqual(@as(usize, 0), d.local_bf16);
++    try t.expectEqual(@as(usize, 335380480), d.global_bf16 * (8192 - 4) * 2560);
++    try t.expectError(error.BadErgoProjection, p.inspect(&lanes, false));
++}
++test "native BF16 dense mode remains BF16" {
++    const q = Mat{ .is_q8 = false, .scale = 0 };
++    const layers = [_]Layer{ .{ .is_local = true, .wqkv = q }, .{ .is_local = false, .wqkv = q } };
++    const d = try p.inspect(&layers, false);
++    try t.expectEqual(@as(usize, 1), d.global_bf16);
++    try t.expectEqual(@as(usize, 0), d.local_q8);
++    try t.expectEqual(@as(usize, 1), d.local_bf16);
++}
++test "recheck actual materialization including packed weight flags and scales" {
++    const bad = [_]Mat{ .{ .is_q8 = true, .scale = 1 }, .{ .is_q8 = false, .scale = 1 }, .{ .is_q8 = false, .scale = 0, .is_q4 = true }, .{ .is_q8 = false, .scale = 0, .ptr = 0 }, .{ .is_q8 = false, .scale = 0, .is_q8_packed = true } };
++    for (bad) |mat| {
++        const layers = [_]Layer{.{ .is_local = false, .wqkv = mat }};
++        try t.expectError(error.BadErgoProjection, p.inspect(&layers, true));
++    }
++    const no_scale = [_]Layer{.{ .is_local = true, .wqkv = .{ .is_q8 = true, .scale = 0 } }};
++    try t.expectError(error.BadErgoProjection, p.inspect(&no_scale, true));
++}
+--- a/zig/src/families/ergo/load.zig
++++ b/zig/src/families/ergo/load.zig
+@@ -7,6 +7,7 @@
+ const core = @import("core");
+ const config = @import("config.zig");
+ const prefetch = @import("prefetch.zig");
++const projection = @import("projection_policy.zig");
+ const init_guard = @import("init_guard.zig");
+ const Config = config.Config;
+ const RankView = config.RankView;
+@@ -656,6 +657,7 @@
+         for (0..cfg.num_layers) |li| {
+             const L = &w.layers[li];
+             const ds = &dense_stages[li];
++            const qkv_q8 = projection.useQ8(use_q8, L.is_local);
+             if (sf.get(try std.fmt.bufPrint(&nb, "layers.{d}.attention_norm.weight", .{li}))) |t| {
+                 try checkVector(t, .f32, H);
+                 L.attention_norm = try w.arena.upload(t.bytes);
+@@ -702,13 +704,13 @@
+                 @memcpy(scratch.items[0 .. q_rows_l * row_b], t.bytes[q_off .. q_off + q_rows_l * row_b]);
+                 @memcpy(scratch.items[q_rows_l * row_b .. (q_rows_l + kv_rows_l) * row_b], t.bytes[k_off .. k_off + kv_rows_l * row_b]);
+                 @memcpy(scratch.items[(q_rows_l + kv_rows_l) * row_b .. tot_rows * row_b], t.bytes[v_off .. v_off + kv_rows_l * row_b]);
+-                L.wqkv = try uploadDense(&w.arena, gpa, &q8_buf, &sc_buf, scratch.items, tot_rows, H, use_q8);
++                L.wqkv = try uploadDense(&w.arena, gpa, &q8_buf, &sc_buf, scratch.items, tot_rows, H, qkv_q8);
+             }
+             {
+                 const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{li});
+                 if (try stageExl3Qkv(gpa, &sf, &ds.wqkv, pfx, H, cfg.num_heads * cfg.head_dim, cfg.num_kv_heads * cfg.head_dim, view.n_heads * cfg.head_dim, view.n_kv_heads * cfg.head_dim, rank)) {
+                     try cfg.checkWidth(.dense, ds.wqkv.k2);
+-                    L.wqkv = try deq.uploadExl3Dense(&w.arena, &ds.wqkv, use_q8);
++                    L.wqkv = try deq.uploadExl3Dense(&w.arena, &ds.wqkv, qkv_q8);
+                     ds.wqkv.deinit(gpa);
+                 }
+             }
+@@ -954,9 +956,13 @@
+         }
+     }
+
++    const qkv = try projection.inspect(w.layers, use_q8);
+     // Publish the final pointer and scale uploads before a non-blocking
+     // inference stream can consume them, even on the no-drafter path.
+     try cuda.Stream.borrowed(d, null).synchronize();
++    std.log.info("ergo target QKV: rank={d} global_bf16={d} local_q8={d} local_bf16={d}", .{
++        rank, qkv.global_bf16, qkv.local_q8, qkv.local_bf16,
++    });
+     if (opt.log) {
+         const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e9;
+         std.log.info("ergo load: rank {d}/{d} ready in {d:.1}s ({d:.2} GiB data, {d:.2} GiB reserved, dense={s}, moe={s}, shared_in={d}/{d})", .{

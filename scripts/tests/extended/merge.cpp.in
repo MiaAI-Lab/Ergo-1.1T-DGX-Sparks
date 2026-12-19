@@ -1,0 +1,70 @@
+// Run the gather on one emulated thread at a time. Include losing ranks.
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+static struct { int x; } blockIdx{0}, blockDim{32}, threadIdx{0};
+unsigned __float_as_uint(float f) {
+    unsigned bits;
+    std::memcpy(&bits, &f, sizeof bits);
+    return bits;
+}
+/*PAIR*/
+/*MERGE*/
+
+ArgmaxPair local(int r, int vocab_base, int idx, float v, int nonfinite = 0) {
+    return ArgmaxPair{/*INIT*/};
+}
+
+int main() {
+    int bad = 0, tests = 0;
+    for (int world : {1, 2, 4})
+    for (int rows : {1, 2, 4, 9, 32, 48}) {
+        const int width = 262144 / world;
+        std::vector<ArgmaxPair> candidates(rows * world);
+        std::vector<int> out(rows + 1, -901);
+        for (int rank = 0; rank < world; rank++)
+            for (int i = 0; i < rows; i++)
+                candidates[rank * rows + i] = local(i, rank * width, i, float(rank));
+        const auto original = candidates;
+        for (int r = 0; r < rows; r++) {
+            auto check = [&](int expected) {
+                blockIdx.x = r / 32;
+                threadIdx.x = r % 32;
+                ergo_merge_argmax_ranked(candidates.data(), out.data(), rows, world, width);
+                ++tests;
+                bad += out[r] != expected || out[rows] != -901;
+                out[r] = -901;
+                candidates = original;
+            };
+            check((world - 1) * width + r);
+            candidates[r].val = float(world - 1);
+            check(r); // Tied scores prefer the lower token ID.
+            candidates[r].val = NAN;
+            check(-1);
+            candidates[r].nonfinite = 1;
+            check(-1);
+            for (int w = 0; w < world; w++) {
+                const int p = w * rows + r;
+                candidates[p] = {};
+                check(-2);
+                candidates[p].idx = -1;
+                check(-2);
+                candidates[p].idx = (w + 1) * width;
+                check(-2);
+                if (rows > 1) {
+                    candidates[p] = original[w * rows + (r + 1) % rows];
+                    check(-2);
+                }
+                if (world > 1) {
+                    candidates[p] = original[((w + 1) % world) * rows + r];
+                    check(-2);
+                }
+            }
+        }
+    }
+    std::printf("Merge mismatches %d/%d\n", bad, tests);
+    return bad != 0;
+}

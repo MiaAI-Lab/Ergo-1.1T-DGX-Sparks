@@ -131,6 +131,16 @@ prepare_nfs() {
   fi
 }
 
+verify_image_profile() {
+  local labels
+  labels=$(docker image inspect -f '{{with .Config.Labels}}{{index . "tf.extended"}}:{{index . "tf.patches"}}{{end}}' "$IMAGE") || return 1
+  if [[ "$ERGO_EXTENDED" == 1 ]]; then
+    [[ "$labels" == "1:$PATCHES_HASH" ]] || fail "Image $IMAGE does not match the extended engine patches"
+  elif [[ "$labels" == 1:* ]]; then
+    fail "Image $IMAGE requires ERGO_EXTENDED=1"
+  fi
+}
+
 prepare_image() {
   resolve_image
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -144,6 +154,7 @@ prepare_image() {
       --build-arg "SM=$SM" \
       --build-arg "ZIG_CPU=$ZIG_CPU" \
       --build-arg "ERGO_MCG=$ERGO_MCG" \
+      --build-arg "ERGO_EXTENDED=$ERGO_EXTENDED" \
       --build-arg "PATCHES_HASH=$PATCHES_HASH" \
       $DOCKER_BUILD_FLAGS \
       -t "$IMAGE" "$REPO_ROOT"
@@ -151,6 +162,7 @@ prepare_image() {
     log "Image present locally: $IMAGE"
   fi
 
+  verify_image_profile
   local local_id; local_id=$(docker image inspect -f '{{.Id}}' "$IMAGE")
   local -a ship_pids=() ship_hosts=()
   for i in $(worker_ids); do

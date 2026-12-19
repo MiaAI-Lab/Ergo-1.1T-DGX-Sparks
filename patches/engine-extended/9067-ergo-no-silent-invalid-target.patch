@@ -1,0 +1,99 @@
+--- a/zig/kernels/cuda/ergo/glue.cu
++++ b/zig/kernels/cuda/ergo/glue.cu
+@@ -5378,12 +5378,12 @@
+     dst[1] = o1;
+ }
+
+-// 14. Local shard argmax over [rows, local_vocab] F32 -> 16-byte/row {float val, int global_idx, int 0, int 0}.
++// 14. Local shard argmax over [rows, local_vocab] F32 -> 16-byte/row {float val, int global_idx, int nonfinite, int 0}.
+ //     Grid: (rows, 1, 1), Block: (1024, 1, 1)
+ struct ArgmaxPair {
+     float val;
+     int idx;
+-    int pad0;
++    int nonfinite;
+     int pad1;
+ };
+
+@@ -5401,9 +5401,15 @@
+     const float* row = local_logits + (size_t)r * local_vocab;
+     float best_v = -INFINITY;
+     int best_i = 0;
++    // Inspect bits even under fast math. This is the unmasked target head.
++    unsigned peak_exp = 0;
+     const int v4 = local_vocab >> 2;
+     for (int i = threadIdx.x; i < v4; i += 1024) {
+         const float4 f = reinterpret_cast<const float4*>(row)[i];
++        peak_exp = max(peak_exp, __float_as_uint(f.x) & 0x7f800000u);
++        peak_exp = max(peak_exp, __float_as_uint(f.y) & 0x7f800000u);
++        peak_exp = max(peak_exp, __float_as_uint(f.z) & 0x7f800000u);
++        peak_exp = max(peak_exp, __float_as_uint(f.w) & 0x7f800000u);
+         const int base = i << 2;
+         if (f.x > best_v) { best_v = f.x; best_i = base; }
+         if (f.y > best_v) { best_v = f.y; best_i = base + 1; }
+@@ -5425,7 +5431,7 @@
+         sm_v[warp] = best_v;
+         sm_i[warp] = best_i;
+     }
+-    __syncthreads();
++    const int nonfinite = __syncthreads_or(peak_exp == 0x7f800000u);
+     if (warp == 0) {
+         float v = sm_v[lane];
+         int idx = sm_i[lane];
+@@ -5439,7 +5445,7 @@
+             }
+         }
+         if (lane == 0) {
+-            out_pairs[r] = ArgmaxPair{v, vocab_base + idx, 0, 0};
++            out_pairs[r] = ArgmaxPair{v, vocab_base + idx, nonfinite, 0};
+         }
+     }
+ }
+@@ -5456,6 +5462,10 @@
+     int best_i = 0;
+     for (int w = 0; w < world; ++w) {
+         const ArgmaxPair p = gathered[(size_t)w * rows + r];
++        if (p.nonfinite || (__float_as_uint(p.val) & 0x7f800000u) == 0x7f800000u) {
++            out_ids[r] = -1;
++            return;
++        }
+         if (p.val > best_v || (p.val == best_v && p.idx < best_i)) {
+             best_v = p.val;
+             best_i = p.idx;
+--- /dev/null
++++ b/zig/src/families/ergo/argmax_guard.zig
+@@ -0,0 +1,16 @@
++const std = @import("std");
++
++pub fn validate(ids: []const i32, vocab: usize) !void {
++    for (ids) |id| {
++        if (id == -1) return error.NonfiniteLogits;
++        if (id < 0 or id >= vocab) return error.InvalidTargetToken;
++    }
++}
++
++test "Ergo gathered target ids reject a failed row and out-of-vocabulary ids" {
++    try validate(&.{ 0, 1, 262143 }, 262144);
++    try std.testing.expectError(error.NonfiniteLogits, validate(&.{ 42, -1, 7 }, 262144));
++    try std.testing.expectError(error.InvalidTargetToken, validate(&.{-2}, 262144));
++    try std.testing.expectError(error.InvalidTargetToken, validate(&.{262144}, 262144));
++    try std.testing.expectError(error.InvalidTargetToken, validate(&.{0}, 0));
++}
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -8405,6 +8405,7 @@
+     }
+
+     pub fn argmaxTo(m: *const Model, s: Stream, rows: usize, dst: []i32) !void {
++        if (rows == 0 or rows > MAX_DECODE_ROWS or rows > dst.len) return error.BadRows;
+         if (m.h_stage) |hp| {
+             const arr: [*]DecodeStage = @ptrCast(@alignCast(hp));
+             const st = &arr[m.last_stage_idx];
+@@ -8415,6 +8416,7 @@
+             try m.d.check(m.d.api.cuMemcpyDtoHAsync_v2(dst.ptr, m.b.argmax, rows * 4, s.handle), "ergo argmaxTo");
+             try s.synchronize();
+         }
++        try @import("argmax_guard.zig").validate(dst[0..rows], m.w.cfg.vocab_size);
+     }
+
+     pub fn sampleDistTo(m: *const Model, s: Stream, rows: usize, dst: []u32) !void {

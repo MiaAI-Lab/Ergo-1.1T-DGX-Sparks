@@ -1,0 +1,95 @@
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -78,7 +78,11 @@
+ const Gemms = struct {
+     gpa: std.mem.Allocator,
+     lt: cuda.cublaslt.Library,
++    // One issuing thread per model. GPU work can outlive the host call and
++    // captured graphs retain device addresses, so slots are never recycled.
+     workspace: u64,
++    owners: [stream_limit]@FieldType(Stream, "handle") = undefined,
++    owned: usize = 0,
+     plans: std.AutoHashMapUnmanaged([3]u64, cuda.cublaslt.Linear) = .empty,
+     rank: usize,
+     diag: bool,
+@@ -131,8 +135,19 @@
+         }
+     };
+
+-
++    const stream_limit = 3; // engine, prefill auxiliary, decode auxiliary
+     const ws_bytes: usize = 32 << 20;
++
++    fn workspaceFor(g: *Gemms, s: Stream) !u64 {
++        for (g.owners[0..g.owned], 0..) |handle, i| {
++            if (s.handle == handle) return g.workspace + i * ws_bytes;
++        }
++        if (g.owned == stream_limit) return error.UnexpectedGemmStream;
++        const slot = g.owned;
++        g.owners[slot] = s.handle;
++        g.owned += 1;
++        return g.workspace + slot * ws_bytes;
++    }
+
+     fn init(gpa: std.mem.Allocator, arena: *load_.Arena, rank: usize) !Gemms {
+         var lt = try cuda.cublaslt.Library.open();
+@@ -140,7 +155,7 @@
+         return .{
+             .gpa = gpa,
+             .lt = lt,
+-            .workspace = try arena.alloc(ws_bytes),
++            .workspace = try arena.alloc(stream_limit * ws_bytes),
+             .rank = rank,
+             .probe = envUsizeDefault("TF_ERGO_LT_PROBE", 0),
+             .diag = envUsizeDefault("TF_ERGO_GEMM_DIAG", 0) == 1,
+@@ -149,7 +164,7 @@
+
+     // A reported CUDA error can be asynchronous. Keep the original error and
+     // TP ordering, without a synchronization, retry, or dump of device data.
+-    fn failed(g: *const Gemms, stage: enum { cache, plan, execute }, rows: usize, n: usize, k: usize, input: cuda.cublaslt.DataType, out: cuda.cublaslt.DataType, cached: bool, err: anyerror) void {
++    fn failed(g: *const Gemms, stage: enum { workspace, cache, plan, execute }, rows: usize, n: usize, k: usize, input: cuda.cublaslt.DataType, out: cuda.cublaslt.DataType, cached: bool, err: anyerror) void {
+         if (!g.diag) return;
+         std.log.err("[ergo-gemm] rank={d} stage={s} rows={d} n={d} k={d} in={s} out={s} plan_cached={} error={s} prefill_offset={?d} layer={?d}", .{
+             g.rank, @tagName(stage), rows, n, k, @tagName(input), @tagName(out), cached, @errorName(err), g.offset, g.layer,
+@@ -171,6 +186,11 @@
+         const trace = Trace{
+             .tag = label, .rows = rows, .n = n, .k = k, .out = out,
+             .main = s.handle == g.main_stream, .aligned = ((x | w | y | g.workspace) & 255) == 0,
++        };
++        const ws = g.workspaceFor(s) catch |e| {
++            trace.emit(g, "workspace_error", null, null, e);
++            g.failed(.workspace, rows, n, k, .bf16, out, false, e);
++            return e;
+         };
+         try trace.begin(g, s);
+         const key = [3]u64{ rows, n, k | (@as(u64, @intCast(@backingInt(out))) << 40) };
+@@ -190,7 +210,7 @@
+         }
+         const need = got.value_ptr.workspace_need;
+         if (!got.found_existing or g.probe == 2) trace.emit(g, "submit", got.found_existing, need, null);
+-        got.value_ptr.run(x, w, y, g.workspace, ws_bytes, s.handle) catch |e| {
++        got.value_ptr.run(x, w, y, ws, ws_bytes, s.handle) catch |e| {
+             trace.emit(g, "execute_error", got.found_existing, need, e);
+             g.failed(.execute, rows, n, k, .bf16, out, got.found_existing, e);
+             return e;
+@@ -202,6 +222,11 @@
+         const trace = Trace{
+             .tag = "int8", .rows = rows, .n = n, .k = k, .out = .i32,
+             .main = s.handle == g.main_stream, .aligned = ((x | w | y | g.workspace) & 255) == 0,
++        };
++        const ws = g.workspaceFor(s) catch |e| {
++            trace.emit(g, "workspace_error", null, null, e);
++            g.failed(.workspace, rows, n, k, .i8, .i32, false, e);
++            return e;
+         };
+         try trace.begin(g, s);
+         const key = [3]u64{ rows, n, k | (@as(u64, 99) << 40) };
+@@ -221,7 +246,7 @@
+         }
+         const need = got.value_ptr.workspace_need;
+         if (!got.found_existing or g.probe == 2) trace.emit(g, "submit", got.found_existing, need, null);
+-        got.value_ptr.run(x, w, y, g.workspace, ws_bytes, s.handle) catch |e| {
++        got.value_ptr.run(x, w, y, ws, ws_bytes, s.handle) catch |e| {
+             trace.emit(g, "execute_error", got.found_existing, need, e);
+             g.failed(.execute, rows, n, k, .i8, .i32, got.found_existing, e);
+             return e;
