@@ -1,0 +1,72 @@
+--- a/zig/kernels/cuda/ergo/glue.cu
++++ b/zig/kernels/cuda/ergo/glue.cu
+@@ -5393,13 +5393,13 @@
+     dst[1] = o1;
+ }
+
+-// 14. Local shard argmax over [rows, local_vocab] F32 -> 16-byte/row {float val, int global_idx, int nonfinite, int 0}.
++// 14. Local shard argmax over [rows, local_vocab] F32 -> 16-byte/row {float val, int global_idx, int nonfinite, int ~row}.
+ //     Grid: (rows, 1, 1), Block: (1024, 1, 1)
+ struct ArgmaxPair {
+     float val;
+     int idx;
+     int nonfinite;
+-    int pad1;
++    int row_tag;
+ };
+
+ extern "C" __global__ void __launch_bounds__(1024) ergo_local_argmax_f32(
+@@ -5460,17 +5460,18 @@
+             }
+         }
+         if (lane == 0) {
+-            out_pairs[r] = ArgmaxPair{v, vocab_base + idx, nonfinite, 0};
++            out_pairs[r] = ArgmaxPair{v, vocab_base + idx, nonfinite, ~r};
+         }
+     }
+ }
+
+ // 15. Merge gathered ArgmaxPairs [world, rows] -> global argmax token ids [rows].
+-extern "C" __global__ void ergo_merge_argmax(
++extern "C" __global__ void ergo_merge_argmax_ranked(
+     const ArgmaxPair* __restrict__ gathered,
+     int* __restrict__ out_ids,
+     int rows,
+-    int world) {
++    int world,
++    int local_vocab) {
+     const int r = blockIdx.x * blockDim.x + threadIdx.x;
+     if (r >= rows) return;
+     float best_v = -INFINITY;
+@@ -5479,6 +5480,12 @@
+         const ArgmaxPair p = gathered[(size_t)w * rows + r];
+         if (p.nonfinite || (__float_as_uint(p.val) & 0x7f800000u) == 0x7f800000u) {
+             out_ids[r] = -1;
++            return;
++        }
++        // Global range alone accepts a zero page, another row, or another
++        // rank's candidate. Check losing shards too. No extra wire bytes.
++        if (p.row_tag != ~r || p.idx < w * local_vocab || p.idx >= (w + 1) * local_vocab) {
++            out_ids[r] = -2;
+             return;
+         }
+         if (p.val > best_v || (p.val == best_v && p.idx < best_i)) {
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -1082,7 +1082,7 @@
+         m.f_q8_to_q4g64 = try m.m_glue.function("ergo_q8_to_q4g64");
+         m.f_q8_to_q4g64_packed = try m.m_glue.function("ergo_q8_to_q4g64_packed");
+         m.f_local_argmax_f32 = try m.m_glue.function("ergo_local_argmax_f32");
+-        m.f_merge_argmax = try m.m_glue.function("ergo_merge_argmax");
++        m.f_merge_argmax = try m.m_glue.function("ergo_merge_argmax_ranked");
+         m.f_unpack_logits_bf16 = try m.m_glue.function("ergo_unpack_logits_bf16");
+         m.f_attn_build_groups = try m.m_attn.function("ergo_attn_build_groups");
+         m.f_attn_decode_tc = try m.m_attn.function(if (m.kv5) "ergo_attn_decode_q5_tc" else "ergo_attn_decode_fp8_tc");
+@@ -8061,6 +8061,7 @@
+                     a.add(m.b.argmax);
+                     a.add(ci(h_rows));
+                     a.add(ci(m.w.world));
++                    a.add(ci(v.local_vocab));
+                     try cuda.launch.launch(m.f_merge_argmax, .{ .grid = .{ .x = u((h_rows + 31) / 32), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &a);
+                 }
+             } else if (head_mode == .dist_pure_t) {

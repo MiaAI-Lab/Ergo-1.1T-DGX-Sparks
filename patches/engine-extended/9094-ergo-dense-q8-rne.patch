@@ -1,0 +1,21 @@
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -4238,10 +4238,16 @@
+     __syncthreads();
+     const float gmax = wmax[0];
+     const float sc = (gmax > 0.0f) ? (gmax / 127.0f) : 1.0f;
+-    const float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
+     if (tid == 0) scales[row] = sc;
++    // Quantize relative to the exact symmetric max, rounding ties to even.
++    // Multiplication by 127 is exact for BF16. Scale both operands by
++    // 2^-8 for very large rows to avoid overflowing the numerator.
++    // A rounded reciprocal can turn 63.5 into 63.499996 and select code 63.
++    const bool big = gmax >= 0x1p121f;
++    const float factor = big ? (127.0f * 0x1p-8f) : 127.0f;
++    const float denom = big ? __fmul_rn(gmax, 0x1p-8f) : ((gmax > 0.0f) ? gmax : 1.0f);
+     for (int c = tid; c < K; c += 256) {
+-        const float q = rintf(__bfloat162float(src[c]) * inv);
++        const float q = rintf(__fdiv_rn(__fmul_rn(__bfloat162float(src[c]), factor), denom));
+         dst[c] = (int8_t)fminf(fmaxf(q, -127.0f), 127.0f);
+     }
+ }

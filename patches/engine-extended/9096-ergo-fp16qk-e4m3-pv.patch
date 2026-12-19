@@ -1,0 +1,36 @@
+--- a/zig/kernels/cuda/ergo/attention.cu
++++ b/zig/kernels/cuda/ergo/attention.cu
+@@ -2417,6 +2417,11 @@
+             m0 != -INFINITY, m1 != -INFINITY);
+         const float inv_tv0 = 1.0f / scales.first;
+         const float inv_tv1 = 1.0f / scales.second;
++        // Match the E4M3 QK kernels for E4M3 KV with FP16 QK. Only the
++        // packed P operand gets the lift, balanced by ergo_pv_widen above
++        // the PV MMA. Q5 unpacking and FP32 running statistics stay intact.
++        const float pv_inv0 = KV5 ? inv_tv0 : inv_tv0 * 0x1p14f;
++        const float pv_inv1 = KV5 ? inv_tv1 : inv_tv1 * 0x1p14f;
+
+         const bool active = interior || (live0 && base <= last0) || (live1 && base <= last1);
+         float sc[4][4];
+@@ -2465,8 +2470,8 @@
+             const size_t h_idx = (slot_base + (size_t)kv_pos) * n_kv_heads + (size_t)hk;
+             if (ok) {
+                 const uint4 v16 = __ldg(reinterpret_cast<const uint4*>(vc + h_idx * D + d0));
+-                const uint2 vw0 = widen4_f16(v16.x), vw1 = widen4_f16(v16.y);
+-                const uint2 vw2 = widen4_f16(v16.z), vw3 = widen4_f16(v16.w);
++                const uint2 vw0 = ergo_pv_widen(v16.x), vw1 = ergo_pv_widen(v16.y);
++                const uint2 vw2 = ergo_pv_widen(v16.z), vw3 = ergo_pv_widen(v16.w);
+                 *reinterpret_cast<uint4*>(&KV0[kk][d0])     = make_uint4(vw0.x, vw0.y, vw1.x, vw1.y);
+                 *reinterpret_cast<uint4*>(&KV0[kk][d0 + 8]) = make_uint4(vw2.x, vw2.y, vw3.x, vw3.y);
+             } else {
+@@ -2527,8 +2532,8 @@
+                     const float p1v = (sc[j][2 + e] == -INFINITY) ? 0.0f : exp2f(sc[j][2 + e] - m1_sub);
+                     s0 += p0v;
+                     s1 += p1v;
+-                    sc[j][e]     = ergo_scale_weight(p0v, vs_value, inv_tv0);
+-                    sc[j][2 + e] = ergo_scale_weight(p1v, vs_value, inv_tv1);
++                    sc[j][e]     = ergo_scale_weight(p0v, vs_value, pv_inv0);
++                    sc[j][2 + e] = ergo_scale_weight(p1v, vs_value, pv_inv1);
+                 }
+             }
+             l0 = l0 * f0 + s0;
