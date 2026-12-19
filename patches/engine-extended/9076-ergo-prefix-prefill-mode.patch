@@ -1,0 +1,111 @@
+--- a/zig/src/families/ergo/slot_prefix.zig
++++ b/zig/src/families/ergo/slot_prefix.zig
+@@ -21,9 +21,21 @@
+     }
+ };
+
++// Only an unconstrained greedy chat with thinking disabled has a
++// separately aligned last row in the combined engine. Preserve both
++// the template mode and this distinction when comparing cache entries.
++const Tail = enum { standard, plain_full, plain_split };
++
++fn schedule(s: anytype) Tail {
++    if (!s.ergo_plain_reference) return .standard;
++    const greedy = s.sampling == null or s.sampling.?.temperature <= 0;
++    return if (greedy and s.grammar == null) .plain_split else .plain_full;
++}
++
+ const Entry = struct {
+     ids: []u32 = &.{},
+     prompt_len: usize = 0,
++    tail: Tail = .standard,
+     highest: usize = 0,
+     draft_highest: usize = 0,
+     serial: u64 = 0,
+@@ -72,6 +84,9 @@
+     } = .{},
+     entries: [32]Entry = @splat(.{}),
+     tick: u64 = 0,
++    // Untiled prefill is cheap. Preserve the cold shape for short
++    // unsplit prompts instead of turning them into a one-row launch.
++    whole_below: usize = 0,
+     local_ring: usize = 4608,
+     local_window: usize = 512,
+     draft_ring: usize = 70656,
+@@ -166,11 +181,16 @@
+         return .{ .slot = slot, .at = replay, .draft_highest = draft_highest, .highest = end + c.local_ring - c.local_window - 1, .restore_end = end, .serial = e.serial };
+     }
+
++    fn canReuse(c: *const Cache, s: anytype, n: usize, tail: Tail) bool {
++        return eligible(s) and (tail == .plain_split or n >= c.whole_below);
++    }
++
+     // No mutation or accounting until the dispatcher actually takes a slot.
+     pub fn pick(c: *const Cache, free: u32, s: anytype, ids: []const u32) Hit {
+         var best = Hit{ .slot = @ctz(free) };
+         if (!c.enabled) return best;
+-        const reuse = eligible(s);
++        const tail = schedule(s);
++        const reuse = c.canReuse(s, ids.len, tail);
+         var blocked = false;
+         var occupied = false;
+         var mask = free;
+@@ -178,7 +198,10 @@
+             const slot: u32 = @ctz(mask);
+             const entry = &c.entries[slot];
+             occupied = occupied or entry.ids.len != 0;
+-            const h = if (reuse) c.candidate(slot, ids, &blocked) else Hit{ .slot = slot };
++            // Filter before ranking so an incompatible longer match cannot
++            // hide a safe one in another slot. Hints use this same lookup.
++            const compatible = c.draft_ring == 0 or entry.tail == tail;
++            const h = if (reuse and compatible) c.candidate(slot, ids, &blocked) else Hit{ .slot = slot };
+             const better_tie = if (h.at == 0) entry.stamp < c.entries[best.slot].stamp else h.serial == 0 and best.serial != 0;
+             if (h.at > best.at or (h.at == best.at and better_tie)) best = h;
+         }
+@@ -203,8 +226,9 @@
+             return;
+         };
+         const stamp = e.stamp;
++        const tail = e.tail;
+         e.clear(a);
+-        e.* = .{ .ids = old, .prompt_len = old.len, .highest = h.highest, .draft_highest = h.draft_highest, .stamp = stamp };
++        e.* = .{ .ids = old, .prompt_len = old.len, .tail = tail, .highest = h.highest, .draft_highest = h.draft_highest, .stamp = stamp };
+     }
+
+     pub fn commit(c: *Cache, a: Allocator, h: Hit, n: usize, restored: bool) Hit {
+@@ -237,7 +261,7 @@
+     }
+     pub fn save(c: *Cache, a: Allocator, slot: u32, filled: usize, p: Progress, s: anytype) void {
+         if (!c.enabled or !s.finished or (s.reason != .stop and s.reason != .length)) return;
+-        if (!eligible(s) or filled != s.prompt().len) return;
++        if (!c.canReuse(s, filled, schedule(s)) or filled != s.prompt().len) return;
+         // A late cancel can coexist with stop. A truncated grammar is an
+         // error at the HTTP layer even when the lane exited normally.
+         if (s.isCancelled()) return;
+@@ -249,6 +273,6 @@
+             return;
+         };
+         c.tick += 1;
+-        c.entries[slot] = .{ .ids = ids, .prompt_len = filled, .highest = p.highest, .draft_highest = p.draft_highest, .stamp = c.tick, .serial = p.serial };
++        c.entries[slot] = .{ .ids = ids, .prompt_len = filled, .tail = schedule(s), .highest = p.highest, .draft_highest = p.draft_highest, .stamp = c.tick, .serial = p.serial };
+     }
+ };
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -2387,6 +2387,7 @@
+             .prefixes = .{
+                 .enabled = su.reuse,
+                 .snapshots = e.checkpoints != null,
++                .whole_below = if (e.dr != null) fwd.PROMPT_THRESH else 0,
+                 .local_ring = fwd.LOCAL_RING,
+                 .local_window = e.w.cfg.local_window,
+                 .draft_ring = if (e.dr) |dr| dr.ring else 0,
+@@ -2470,6 +2471,8 @@
+     // Complete the startup-only reverse frame before any snapshot receipt.
+     try e.rankCensus();
+     if (tc.rank == 0) {
++        if (own.l.prefixes.enabled and own.e.dr != null)
++            std.log.info("ergo prefix: separate_plain=1 whole_below={d}", .{own.l.prefixes.whole_below});
+         std.log.info("ergo tp4 v5 reuse={d} snapshot={d} hint={d} single={d} draft={d} confirmed", .{
+             @intFromBool(own.l.prefixes.enabled), @intFromBool(own.l.prefixes.snapshots),
+             @intFromBool(own.l.backend().vtable.prefix_hint != null), @intFromBool(own.l.single_replay), @intFromBool(own.e.dr != null),

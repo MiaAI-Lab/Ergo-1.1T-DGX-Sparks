@@ -1,0 +1,27 @@
+--- a/zig/kernels/cuda/ergo/dspark.cu
++++ b/zig/kernels/cuda/ergo/dspark.cu
+@@ -1677,7 +1677,9 @@
+     const DraftSampleMeta meta = smeta ? smeta[s] : DraftSampleMeta{0ull, 1.0f, -INFINITY, 0u, 0u, 0.0f, 0u};
+     const bool coupled = (meta.flags & 1u) != 0u;
+     const bool has_filter = (meta.tail_margin > 0.0f) || (meta.min_log > -1e20f);
+-    __shared__ float sm[8];
++    // The second reduction can begin before every warp has consumed
++    // the unfiltered maximum. Give the broadcast its own word.
++    __shared__ float sm[9];
+
+     // Single-pass mx (+ gm when coupled without tail/min_p filter) halves base_logits DRAM reads!
+     if (!coupled || !has_filter) {
+@@ -1754,11 +1756,11 @@
+         float m = sm[0];
+ #pragma unroll
+         for (int w = 1; w < 8; ++w) m = fmaxf(m, sm[w]);
+-        sm[0] = m;
++        sm[8] = m;
+         row_stats[row * 2 + 0] = m;
+     }
+     __syncthreads();
+-    const float g_mx = sm[0];
++    const float g_mx = sm[8];
+     const float inv_t = meta.inv_t;
+     const float safe_inv_t = fmaxf(inv_t, 1e-6f);
+     float lo_v = g_mx - 24.0f / safe_inv_t;

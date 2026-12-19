@@ -1,0 +1,88 @@
+diff --git a/zig/kernels/cuda/ergo/attention.cu b/zig/kernels/cuda/ergo/attention.cu
+index 3e0fc23..dd6090a 100644
+--- a/zig/kernels/cuda/ergo/attention.cu
++++ b/zig/kernels/cuda/ergo/attention.cu
+@@ -1142,8 +1142,9 @@ __device__ __forceinline__ void ergo_attn_verify_fp8_tc_impl(
+                         const int j2 = key2 - base_pos;
+                         const bool ok0 = live0 && key2 < k_end && ((key2 < base_pos) ? (key2 >= lo0) : (j2 < 16 && ((tm0 >> j2) & 1u) != 0u));
+                         const bool ok1 = live1 && key2 < k_end && ((key2 < base_pos) ? (key2 >= lo1) : (j2 < 16 && ((tm1 >> j2) & 1u) != 0u));
+-                        sc[j][e]     = ok0 ? (sc[j][e] * ks_v * q_sc0) : -INFINITY;
+-                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * ks_v * q_sc1) : -INFINITY;
++                        // A changed tile boundary must preserve the interior QK rounding order.
++                        sc[j][e]     = ok0 ? (sc[j][e] * (ks_v * q_sc0)) : -INFINITY;
++                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * (ks_v * q_sc1)) : -INFINITY;
+                         mx0 = fmaxf(mx0, sc[j][e]);
+                         mx1 = fmaxf(mx1, sc[j][2 + e]);
+                     }
+@@ -1724,8 +1725,9 @@ __device__ __forceinline__ void ergo_attn_verify_q5_async_b10_impl(
+                         const float ks_v = Ksc[kk2];
+                         const bool ok0 = live0 && key2 < k_end && ((key2 < base_pos) ? (key2 >= lo0) : (j2 < 16 && ((tm0 >> j2) & 1u) != 0u));
+                         const bool ok1 = live1 && key2 < k_end && ((key2 < base_pos) ? (key2 >= lo1) : (j2 < 16 && ((tm1 >> j2) & 1u) != 0u));
+-                        sc[j][e]     = ok0 ? (sc[j][e] * ks_v * q_sc0) : -INFINITY;
+-                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * ks_v * q_sc1) : -INFINITY;
++                        // A changed tile boundary must preserve the interior QK rounding order.
++                        sc[j][e]     = ok0 ? (sc[j][e] * (ks_v * q_sc0)) : -INFINITY;
++                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * (ks_v * q_sc1)) : -INFINITY;
+                         mx0 = fmaxf(mx0, sc[j][e]); mx1 = fmaxf(mx1, sc[j][2 + e]);
+                     }
+                 }
+@@ -2807,8 +2809,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_attn_prefill_fp8_qk(
+                         const float ks_v = Ksc[st][kk2];
+                         const bool ok0 = live0 && key2 <= last0 && key2 >= lo0;
+                         const bool ok1 = live1 && key2 <= last1 && key2 >= lo1;
+-                        sc[j][e]     = ok0 ? (sc[j][e] * ks_v * q_sc0) : -INFINITY;
+-                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * ks_v * q_sc1) : -INFINITY;
++                        // A changed tile boundary must preserve the interior QK rounding order.
++                        sc[j][e]     = ok0 ? (sc[j][e] * (ks_v * q_sc0)) : -INFINITY;
++                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * (ks_v * q_sc1)) : -INFINITY;
+                         mx0 = fmaxf(mx0, sc[j][e]);
+                         mx1 = fmaxf(mx1, sc[j][2 + e]);
+                     }
+@@ -3128,8 +3131,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_attn_prefill_fp8_qk_pv
+                         const float ks_v = Ksc[st][kk2];
+                         const bool ok0 = live0 && key2 <= last0 && key2 >= lo0;
+                         const bool ok1 = live1 && key2 <= last1 && key2 >= lo1;
+-                        sc[j][e]     = ok0 ? (sc[j][e] * ks_v * q_sc0) : -INFINITY;
+-                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * ks_v * q_sc1) : -INFINITY;
++                        // A changed tile boundary must preserve the interior QK rounding order.
++                        sc[j][e]     = ok0 ? (sc[j][e] * (ks_v * q_sc0)) : -INFINITY;
++                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * (ks_v * q_sc1)) : -INFINITY;
+                         mx0 = fmaxf(mx0, sc[j][e]);
+                         mx1 = fmaxf(mx1, sc[j][2 + e]);
+                     }
+@@ -3421,8 +3425,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_attn_prefill_fp8_qk_sp
+                         const float ks_v = Ksc[st][kk2];
+                         const bool ok0 = live0 && key2 <= last0;
+                         const bool ok1 = live1 && key2 <= last1;
+-                        sc[j][e]     = ok0 ? (sc[j][e] * ks_v * q_sc0) : -INFINITY;
+-                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * ks_v * q_sc1) : -INFINITY;
++                        // A changed tile boundary must preserve the interior QK rounding order.
++                        sc[j][e]     = ok0 ? (sc[j][e] * (ks_v * q_sc0)) : -INFINITY;
++                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * (ks_v * q_sc1)) : -INFINITY;
+                         mx0 = fmaxf(mx0, sc[j][e]);
+                         mx1 = fmaxf(mx1, sc[j][2 + e]);
+                     }
+@@ -3777,8 +3782,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_attn_prefill_q5_fp8_qk
+                         const float ks_v = Ksc[st][kk2];
+                         const bool ok0 = live0 && key2 <= last0 && key2 >= lo0;
+                         const bool ok1 = live1 && key2 <= last1 && key2 >= lo1;
+-                        sc[j][e]     = ok0 ? (sc[j][e] * ks_v * q_sc0) : -INFINITY;
+-                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * ks_v * q_sc1) : -INFINITY;
++                        // A changed tile boundary must preserve the interior QK rounding order.
++                        sc[j][e]     = ok0 ? (sc[j][e] * (ks_v * q_sc0)) : -INFINITY;
++                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * (ks_v * q_sc1)) : -INFINITY;
+                         mx0 = fmaxf(mx0, sc[j][e]);
+                         mx1 = fmaxf(mx1, sc[j][2 + e]);
+                     }
+@@ -4083,8 +4089,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) ergo_attn_prefill_q5_fp8_qk
+                         const float ks_v = Ksc[st][kk2];
+                         const bool ok0 = live0 && key2 <= last0;
+                         const bool ok1 = live1 && key2 <= last1;
+-                        sc[j][e]     = ok0 ? (sc[j][e] * ks_v * q_sc0) : -INFINITY;
+-                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * ks_v * q_sc1) : -INFINITY;
++                        // A changed tile boundary must preserve the interior QK rounding order.
++                        sc[j][e]     = ok0 ? (sc[j][e] * (ks_v * q_sc0)) : -INFINITY;
++                        sc[j][2 + e] = ok1 ? (sc[j][2 + e] * (ks_v * q_sc1)) : -INFINITY;
+                         mx0 = fmaxf(mx0, sc[j][e]);
+                         mx1 = fmaxf(mx1, sc[j][2 + e]);
+                     }

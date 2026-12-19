@@ -1,0 +1,44 @@
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -4445,7 +4445,10 @@
+     const int row = blockIdx.x;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int nblks = K >> 7;
+-    __shared__ float sm[8];
++    // The next slot can start writing warp maxima before every warp has
++    // read this slot's inverse. Keep it in a disjoint broadcast word.
++    // The next maxima barrier protects that word before it is reused.
++    __shared__ float sm[9];
+     if (nblks == 64) {
+         float xr[8][4];
+ #pragma unroll
+@@ -4493,12 +4496,12 @@
+                 if (lane == 0) {
+                     const float sc = (mx > 0.0f) ? (mx / 448.0f) : 1.0f;
+                     const float inv = (mx > 0.0f) ? (448.0f / mx) : 0.0f;
+-                    sm[0] = inv;
++                    sm[8] = inv;
+                     xu_sc[p_idx] = sc;
+                 }
+             }
+             __syncthreads();
+-            const float inv = sm[0];
++            const float inv = sm[8];
+             uint8_t* dst = xu_fp8 + (size_t)p_idx * K;
+ #pragma unroll
+             for (int bi = 0; bi < 8; ++bi) {
+@@ -4546,12 +4549,12 @@
+             if (lane == 0) {
+                 const float sc = (mx > 0.0f) ? (mx / 448.0f) : 1.0f;
+                 const float inv = (mx > 0.0f) ? (448.0f / mx) : 0.0f;
+-                sm[0] = inv;
++                sm[8] = inv;
+                 xu_sc[p_idx] = sc;
+             }
+         }
+         __syncthreads();
+-        const float inv = sm[0];
++        const float inv = sm[8];
+         uint8_t* dst = xu_fp8 + (size_t)p_idx * K;
+         for (int blk = warp; blk < nblks; blk += 8) {
+             const int col = blk * 128 + 4 * lane;

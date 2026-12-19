@@ -1,0 +1,69 @@
+--- a/zig/src/families/ergo/projection_policy.zig
++++ b/zig/src/families/ergo/projection_policy.zig
+@@ -1,7 +1,9 @@
+-//! Preserve the dequantized BF16 weights of full-context QKV projections.
+-//! Local QKV, output projection, expert and drafter weights retain their policy.
++//! Isolated QKV precision comparison. Preserve the reconstructed BF16 target
++//! weights in all attention layers. Other dense matrices keep their own policy.
++const requantize_local_qkv = false;
++
+ pub fn useQ8(dense_q8: bool, local: bool) bool {
+-    return dense_q8 and local;
++    return requantize_local_qkv and dense_q8 and local;
+ }
+
+ pub const Counts = struct {
+--- a/zig/src/families/ergo/precision_test.zig
++++ b/zig/src/families/ergo/precision_test.zig
+@@ -3,22 +3,37 @@
+ const Mat = struct { is_q8: bool, is_q4: bool = false, is_q4_packed: bool = false, is_q8_packed: bool = false, scale: u64, ptr: u64 = 2048 };
+ const Layer = struct { is_local: bool, wqkv: Mat };
+
+-test "all global QKV projections keep BF16 and all local projections follow dense mode" {
+-    var lanes: [64]Layer = undefined;
+-    for (&lanes, 0..) |*l, i| {
+-        const local = (i + 1) % 4 != 0;
+-        const want = p.useQ8(true, local);
+-        try t.expectEqual(local, want);
+-        try t.expect(!p.useQ8(false, local));
+-        l.* = .{ .is_local = local, .wqkv = .{ .is_q8 = want, .scale = if (want) 1024 else 0 } };
++fn bf16Fixture() [64]Layer {
++    var layers: [64]Layer = undefined;
++    for (&layers, 0..) |*layer, i| {
++        layer.* = .{ .is_local = (i + 1) % 4 != 0, .wqkv = .{ .is_q8 = false, .scale = 0 } };
+     }
+-    const d = try p.inspect(&lanes, true);
+-    try t.expectEqual(@as(usize, 16), d.global_bf16);
+-    try t.expectEqual(@as(usize, 48), d.local_q8);
+-    try t.expectEqual(@as(usize, 0), d.local_bf16);
+-    try t.expectEqual(@as(usize, 335380480), d.global_bf16 * (8192 - 4) * 2560);
+-    try t.expectError(error.BadErgoProjection, p.inspect(&lanes, false));
++    return layers;
+ }
++
++test "the TP4 QKV precision experiment keeps all target projections in BF16" {
++    const layers = bf16Fixture();
++    for ([_]bool{ false, true }) |dense_q8| {
++        try t.expect(!p.useQ8(dense_q8, false));
++        try t.expect(!p.useQ8(dense_q8, true));
++        const d = try p.inspect(&layers, dense_q8);
++        try t.expectEqual(@as(usize, 16), d.global_bf16);
++        try t.expectEqual(@as(usize, 0), d.local_q8);
++        try t.expectEqual(@as(usize, 48), d.local_bf16);
++        try t.expectEqual(@as(usize, 335380480), d.global_bf16 * (8192 - 4) * 2560);
++        try t.expectEqual(@as(usize, 1006141440), d.local_bf16 * (8192 - 4) * 2560);
++    }
++}
++
++test "a single residual Q8 matrix with a valid scale fails the QKV audit" {
++    for (0..64) |i| {
++        var layers = bf16Fixture();
++        layers[i].wqkv = .{ .is_q8 = true, .scale = 1024 };
++        try t.expectError(error.BadErgoProjection, p.inspect(&layers, true));
++        try t.expectError(error.BadErgoProjection, p.inspect(&layers, false));
++    }
++}
++
+ test "native BF16 dense mode remains BF16" {
+     const q = Mat{ .is_q8 = false, .scale = 0 };
+     const layers = [_]Layer{ .{ .is_local = true, .wqkv = q }, .{ .is_local = false, .wqkv = q } };

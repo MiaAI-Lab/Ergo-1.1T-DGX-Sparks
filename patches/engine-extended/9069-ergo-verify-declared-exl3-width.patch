@@ -1,0 +1,177 @@
+--- a/zig/src/families/ergo/config.zig
++++ b/zig/src/families/ergo/config.zig
+@@ -26,6 +26,21 @@
+     // EXL3 routed expert quantization metadata (default mul1, up=3bpw, down=3bpw)
+     up_k2: u32 = 6,
+     down_k2: u32 = 6,
++    // Older exports have no declared widths. Never check the fallback
++    // layout hints against a trellis as if they were explicit metadata.
++    declared_experts: bool = false,
++    head_k2: ?u32 = null,
++    dense_k2: ?u32 = null,
++
++    pub fn checkWidth(self: Config, kind: enum { head, dense, up, down }, actual: u32) !void {
++        const declared: ?u32 = switch (kind) {
++            .head => self.head_k2,
++            .dense => self.dense_k2,
++            .up => if (self.declared_experts) self.up_k2 else null,
++            .down => if (self.declared_experts) self.down_k2 else null,
++        };
++        if (declared) |k2| if (k2 != actual) return error.TrellisWidthMismatch;
++    }
+
+     pub fn isLocalLayer(self: Config, li: usize) bool {
+         const n = @max(@as(usize, 1), self.global_every);
+@@ -120,6 +135,9 @@
+             .routed_scaling_factor = try positiveScale(o, "moe_routed_scaling_factor"),
+             .up_k2 = bits.up,
+             .down_k2 = bits.down,
++            .declared_experts = bits.experts,
++            .head_k2 = bits.head,
++            .dense_k2 = bits.dense,
+         };
+         try cfg.validate();
+         return cfg;
+@@ -201,7 +219,7 @@
+     return error.InvalidQuantConfig;
+ }
+
+-fn parseQuant(o: std.json.ObjectMap) !struct { up: u32, down: u32 } {
++fn parseQuant(o: std.json.ObjectMap) !struct { up: u32, down: u32, experts: bool, head: ?u32, dense: ?u32 } {
+     const qv = o.get("quantization_config") orelse return error.NotExl3;
+     if (qv != .object) return error.InvalidQuantConfig;
+     const qo = qv.object;
+@@ -209,11 +227,20 @@
+     if (qm != .string or !std.mem.eql(u8, qm.string, "exl3")) return error.NotExl3;
+     const cb = qo.get("codebook") orelse return error.UnsupportedCodebook;
+     if (cb != .string or !std.mem.eql(u8, cb.string, "mul1")) return error.UnsupportedCodebook;
+-    if (qo.get("dense_bits")) |v| _ = try parseWidth(v, false);
+-    if (qo.get("head_bits")) |v| _ = try parseWidth(v, false);
+-    const bpp = qo.get("bits_per_projection") orelse return .{ .up = 6, .down = 6 };
++    const dense = if (qo.get("dense_bits")) |v| try parseWidth(v, false) else null;
++    const head = if (qo.get("head_bits")) |v| try parseWidth(v, false) else null;
++    const bpp = qo.get("bits_per_projection") orelse return .{
++        .head = head,
++        .dense = dense,
++        .experts = false,
++        .up = 6,
++        .down = 6,
++    };
+     if (bpp != .object) return error.InvalidQuantConfig;
+     return .{
++        .head = head,
++        .dense = dense,
++        .experts = true,
+         .up = try parseWidth(bpp.object.get("up_proj") orelse return error.InvalidQuantConfig, true),
+         .down = try parseWidth(bpp.object.get("down_proj") orelse return error.InvalidQuantConfig, true),
+     };
+--- a/zig/src/families/ergo/config_test.zig
++++ b/zig/src/families/ergo/config_test.zig
+@@ -160,3 +160,33 @@
+     const legacy = try parseVariant("\"bits_per_projection\"", "\"legacy\"");
+     try std.testing.expect(legacy.up_k2 == 6 and legacy.down_k2 == 6);
+ }
++
++test "Trellis widths must agree with each explicit EXL3 projection" {
++    const c = try Config.parse(allocator, fixture);
++    try c.checkWidth(.head, 12);
++    try c.checkWidth(.dense, 10);
++    try c.checkWidth(.up, 5);
++    try c.checkWidth(.down, 5);
++    const mismatch = error.TrellisWidthMismatch;
++    try std.testing.expectError(mismatch, c.checkWidth(.head, 10));
++    try std.testing.expectError(mismatch, c.checkWidth(.dense, 12));
++    try std.testing.expectError(mismatch, c.checkWidth(.up, 6));
++    try std.testing.expectError(mismatch, c.checkWidth(.down, 4));
++    const alt = try parseVariant("\"down_proj\": 2.5", "\"down_proj\": 3.0");
++    try alt.checkWidth(.up, 5);
++    try alt.checkWidth(.down, 6);
++    try std.testing.expectError(mismatch, alt.checkWidth(.down, 5));
++}
++
++test "Legacy exports without widths still infer the real trellis precision" {
++    const h = try parseVariant("\"head_bits\": 6.0,", "");
++    try h.checkWidth(.head, 10);
++    try std.testing.expectError(error.TrellisWidthMismatch, h.checkWidth(.dense, 12));
++    const d = try parseVariant("\"dense_bits\": 5.0,", "");
++    try d.checkWidth(.dense, 12);
++    try std.testing.expectError(error.TrellisWidthMismatch, d.checkWidth(.head, 10));
++    const e = try parseVariant("\"bits_per_projection\"", "\"legacy_ignored\"");
++    try e.checkWidth(.up, 5);
++    try e.checkWidth(.down, 4);
++    try std.testing.expectError(error.TrellisWidthMismatch, e.checkWidth(.head, 10));
++}
+--- a/zig/src/families/ergo/load.zig
++++ b/zig/src/families/ergo/load.zig
+@@ -647,6 +647,7 @@
+             w.lm_head = try uploadDense(&w.arena, gpa, &q8_buf, &sc_buf, t.bytes[lo .. lo + nbytes], view.local_vocab, H, use_q8);
+         }
+         if (try stageExl3Col(gpa, &sf, &lm_stage, "output", H, view.local_vocab, rank * view.local_vocab, world)) {
++            try cfg.checkWidth(.head, lm_stage.k2);
+             w.lm_head = try deq.uploadExl3Dense(&w.arena, &lm_stage, use_q8);
+             lm_stage.deinit(gpa);
+         }
+@@ -706,6 +707,7 @@
+             {
+                 const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{li});
+                 if (try stageExl3Qkv(gpa, &sf, &ds.wqkv, pfx, H, cfg.num_heads * cfg.head_dim, cfg.num_kv_heads * cfg.head_dim, view.n_heads * cfg.head_dim, view.n_kv_heads * cfg.head_dim, rank)) {
++                    try cfg.checkWidth(.dense, ds.wqkv.k2);
+                     L.wqkv = try deq.uploadExl3Dense(&w.arena, &ds.wqkv, use_q8);
+                     ds.wqkv.deinit(gpa);
+                 }
+@@ -721,6 +723,7 @@
+                 const local_cols = view.n_heads * cfg.head_dim;
+                 const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{li});
+                 if (try stageExl3Row(gpa, &sf, &ds.wo, pfx, local_cols, H, rank * local_cols, world)) {
++                    try cfg.checkWidth(.dense, ds.wo.k2);
+                     L.wo = try deq.uploadExl3Dense(&w.arena, &ds.wo, use_q8);
+                     ds.wo.deinit(gpa);
+                 }
+@@ -736,6 +739,7 @@
+                 {
+                     const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{li});
+                     if (try stageExl3Col(gpa, &sf, &ds.up, pfx, H, view.dense_inter, rank * view.dense_inter, world)) {
++                        try cfg.checkWidth(.dense, ds.up.k2);
+                         L.dense_up = try deq.uploadExl3Dense(&w.arena, &ds.up, use_q8);
+                         ds.up.deinit(gpa);
+                     }
+@@ -748,6 +752,7 @@
+                 {
+                     const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{li});
+                     if (try stageExl3Row(gpa, &sf, &ds.dn, pfx, view.dense_inter, H, rank * view.dense_inter, world)) {
++                        try cfg.checkWidth(.dense, ds.dn.k2);
+                         L.dense_down = try deq.uploadExl3Dense(&w.arena, &ds.dn, use_q8);
+                         ds.dn.deinit(gpa);
+                     }
+@@ -770,6 +775,7 @@
+                 {
+                     const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{li});
+                     if (try stageExl3Col(gpa, &sf, &ds.up, pfx, H, view.shared_inter, rank * view.shared_inter, world)) {
++                        try cfg.checkWidth(.dense, ds.up.k2);
+                         L.shared_up_t = try deq.uploadExl3Dense(&w.arena, &ds.up, use_q8);
+                         ds.up.deinit(gpa);
+                     }
+@@ -782,6 +788,7 @@
+                 {
+                     const pfx = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{li});
+                     if (try stageExl3Row(gpa, &sf, &ds.dn, pfx, view.shared_inter, H, rank * view.shared_inter, world)) {
++                        try cfg.checkWidth(.dense, ds.dn.k2);
+                         L.shared_down_t = try deq.uploadExl3Dense(&w.arena, &ds.dn, use_q8);
+                         ds.dn.deinit(gpa);
+                     }
+@@ -819,6 +826,7 @@
+                             try checkVector(suh, .f16, H);
+                             try checkVector(svh, .f16, cfg.moe_inter);
+                             const k2: u32 = @intCast(tr.shape[2] / 8);
++                            try cfg.checkWidth(.up, k2);
+                             if (view.moe_tp4) {
+                                 const kt_total: usize = @intCast(tr.shape[0]);
+                                 const nt_total: usize = @intCast(tr.shape[1]);
+@@ -851,6 +859,7 @@
+                             try checkVector(suh, .f16, cfg.moe_inter);
+                             try checkVector(svh, .f16, H);
+                             const k2: u32 = @intCast(tr.shape[2] / 8);
++                            try cfg.checkWidth(.down, k2);
+                             if (tp4_hstripe) {
+                                 // R37: Unified Hidden-Stripe down_proj sharding (K_full=4096, N_loc=H/4=2048).
+                                 const kt_total: usize = @intCast(tr.shape[0]);

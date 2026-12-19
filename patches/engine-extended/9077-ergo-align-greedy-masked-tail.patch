@@ -1,0 +1,86 @@
+--- a/zig/src/families/ergo/slot_prefix.zig
++++ b/zig/src/families/ergo/slot_prefix.zig
+@@ -21,15 +21,15 @@
+     }
+ };
+
+-// Only an unconstrained greedy chat with thinking disabled has a
+-// separately aligned last row in the combined engine. Preserve both
+-// the template mode and this distinction when comparing cache entries.
++// Matching a split tail requires the same KV layout. Long greedy chats
++// with thinking disabled align the last row for both ordinary and masked
++// heads. Only the head consumes the mask. Never cache its logits here.
+ const Tail = enum { standard, plain_full, plain_split };
+
+-fn schedule(s: anytype) Tail {
++fn schedule(c: *const Cache, s: anytype, n: usize) Tail {
+     if (!s.ergo_plain_reference) return .standard;
+     const greedy = s.sampling == null or s.sampling.?.temperature <= 0;
+-    return if (greedy and s.grammar == null) .plain_split else .plain_full;
++    return if (greedy and (s.grammar == null or c.alignMasked(n))) .plain_split else .plain_full;
+ }
+
+ const Entry = struct {
+@@ -181,6 +181,12 @@
+         return .{ .slot = slot, .at = replay, .draft_highest = draft_highest, .highest = end + c.local_ring - c.local_window - 1, .restore_end = end, .serial = e.serial };
+     }
+
++    // whole_below is set only when the combined prefill path is present.
++    // Use the same predicate for cache admission, lookup and row planning.
++    pub fn alignMasked(c: *const Cache, n: usize) bool {
++        return c.draft_ring != 0 and c.whole_below != 0 and n >= c.whole_below;
++    }
++
+     fn canReuse(c: *const Cache, s: anytype, n: usize, tail: Tail) bool {
+         return eligible(s) and (tail == .plain_split or n >= c.whole_below);
+     }
+@@ -189,7 +195,7 @@
+     pub fn pick(c: *const Cache, free: u32, s: anytype, ids: []const u32) Hit {
+         var best = Hit{ .slot = @ctz(free) };
+         if (!c.enabled) return best;
+-        const tail = schedule(s);
++        const tail = schedule(c, s, ids.len);
+         const reuse = c.canReuse(s, ids.len, tail);
+         var blocked = false;
+         var occupied = false;
+@@ -261,7 +267,8 @@
+     }
+     pub fn save(c: *Cache, a: Allocator, slot: u32, filled: usize, p: Progress, s: anytype) void {
+         if (!c.enabled or !s.finished or (s.reason != .stop and s.reason != .length)) return;
+-        if (!c.canReuse(s, filled, schedule(s)) or filled != s.prompt().len) return;
++        const tail = schedule(c, s, filled);
++        if (!c.canReuse(s, filled, tail) or filled != s.prompt().len) return;
+         // A late cancel can coexist with stop. A truncated grammar is an
+         // error at the HTTP layer even when the lane exited normally.
+         if (s.isCancelled()) return;
+@@ -273,6 +280,6 @@
+             return;
+         };
+         c.tick += 1;
+-        c.entries[slot] = .{ .ids = ids, .prompt_len = filled, .tail = schedule(s), .highest = p.highest, .draft_highest = p.draft_highest, .stamp = c.tick, .serial = p.serial };
++        c.entries[slot] = .{ .ids = ids, .prompt_len = filled, .tail = tail, .highest = p.highest, .draft_highest = p.draft_highest, .stamp = c.tick, .serial = p.serial };
+     }
+ };
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -1003,14 +1003,18 @@
+         // Keep the final prefill shape independent of a full cache hit.
+         // DSpark needs the prefill path for its own KV, even with draft=false.
+         const tail = @import("prompt_tail.zig");
+-        const eligible = tail.reusablePrompt(l.prefixes.enabled, ids.len, greedy, s.grammar != null, prefix.eligible(s));
++        // In combined mode, reserve the same final row for long greedy
++        // plain chats. A constrained last row still uses promptMasked,
++        // including on a full prefix hit. Never use this for promptSingle.
++        const align_masked = l.e.dr != null and l.prefixes.alignMasked(ids.len);
++        const eligible = tail.reusablePrompt(l.prefixes.enabled, ids.len, greedy, s.grammar != null and !align_masked, prefix.eligible(s));
+         const remaining = ids.len - at;
+         const replay = l.single_replay and l.prefixes.enabled and s.cached > 0 and
+             at == s.cached and remaining == 1;
+         const step = tail.plan(.{
+             .remaining = remaining,
+             .cap = cap,
+-            .align_decode = l.single_replay and eligible,
++            .align_decode = l.single_replay and eligible and s.grammar == null,
+             .align_prompt = tail.combined(l.e.dr != null, s.ergo_plain_reference, eligible),
+             .replay = replay,
+         });
