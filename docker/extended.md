@@ -12,14 +12,18 @@ of these commands. The first keeps prefix sharing off.
 
 ```bash
 ERGO_EXTENDED=1 ./start.sh
-ERGO_EXTENDED=1 ERGO_PREFIX=single-domain ./start.sh
+HOST=127.0.0.1 ERGO_EXTENDED=1 ERGO_PREFIX=single-domain ./start.sh
 ```
 
 Only use `single-domain` when all clients are allowed to share prompt history.
 An idle slot can reuse matching tokens from an earlier request. This can change
 timing across clients. API keys do not partition the cache. The option enables
 prefix reuse, local KV snapshots and slot hints together, with single-row replay
-disabled so the DSpark drafter can stay loaded.
+disabled so the DSpark drafter can stay loaded. Use a private listener and restrict
+access to that domain. The second example serves the API on loopback at
+`http://127.0.0.1:8888/v1` with the default port. Keep the default causal S8
+draft window of 65536, ring of
+70656 and zero tap shift. The main context must be at least 65536.
 
 With no overrides, the extended profile selects four slots of 262144 tokens,
 FP8 KV, Q8 dense weights with BF16 QKV, and `TF_ERGO_PREFILL_W8A8=0`.
@@ -40,9 +44,10 @@ verifies the pinned source digest and generates a local copy of
 `grammar_functor.cc` with the repeat expansion threshold reduced from 128 to 32.
 This limits expansion of long bounded strings while retaining their bounds.
 
-To return to the original recipe, stop all ranks, clear any image override and
-start with `ERGO_EXTENDED=0 ERGO_PREFIX=off ./start.sh`. Check any explicit
-toolchain or context settings too.
+To return to the original recipe, use `ERGO_EXTENDED=0 ERGO_PREFIX=off ./stop.sh`
+to stop all ranks, clear any image override and restart with
+`ERGO_EXTENDED=0 ERGO_PREFIX=off ./start.sh`. Check any explicit toolchain
+or context settings too.
 
 ## Review map
 

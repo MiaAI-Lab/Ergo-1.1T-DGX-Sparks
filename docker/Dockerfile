@@ -1,7 +1,7 @@
 # TensorFold native (Zig) CUDA server for Amazon-FMR/Ergo-1.1T-EXL3 (mul1 default, opt-in mcg) on 4x NVIDIA DGX Spark (GB10, sm_121, aarch64).
 #
 # TP=4 across spark1..spark4 over ConnectX-7 (NCCL + optional RoCE), weights served from spark1 over NFS.
-# Build context: recipe repository root (this file is docker/Dockerfile; only engine patch directories are copied).
+# Build context: recipe repository root (this file is docker/Dockerfile; the patch selector and three patch directories are copied).
 
 ARG CUDA_VERSION=13.3.1
 ARG UBUNTU=ubuntu24.04
@@ -55,13 +55,10 @@ ARG ERGO_EXTENDED=0
 COPY patches/engine/ /opt/tf-patches/engine/
 COPY patches/engine-mul1/ /opt/tf-patches/engine-mul1/
 COPY patches/engine-extended/ /opt/tf-patches/engine-extended/
+COPY patches/series.sh /opt/tf-patches/series.sh
 RUN shopt -s nullglob \
- && patches=(/opt/tf-patches/engine/*.patch) \
- && if [[ "${ERGO_MCG}" != "1" ]]; then patches+=(/opt/tf-patches/engine-mul1/*.patch); fi \
- && if [[ "${ERGO_EXTENDED}" == 1 ]]; then \
-      [[ "${ERGO_MCG}" == 0 ]] || { echo "Extended patches require mul1" >&2; exit 1; }; \
-      patches+=(/opt/tf-patches/engine-extended/*.patch); \
-    elif [[ "${ERGO_EXTENDED}" != 0 ]]; then echo "Invalid ERGO_EXTENDED" >&2; exit 1; fi \
+ && source /opt/tf-patches/series.sh \
+ && ergo_patch_series /opt/tf-patches \
  && for p in "${patches[@]}"; do \
       echo "apply ${p#/opt/tf-patches/}"; git apply --check "${p}" && git apply "${p}" || exit 1; \
     done \

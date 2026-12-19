@@ -3,7 +3,7 @@
 set -euo pipefail
 export ERGO_TEST_TEMPLATE="$(cd "$(dirname "$0")/../../.." && pwd)/templates/ergo.jinja"
 cd "${1:?pass the patched TensorFold source directory}"
-[[ $(zig version) == "$(cat .zig-version)" ]]
+test "$(zig version)" = "$(cat .zig-version)"
 for unit in config_test prefetch warmup attention_groups init_guard local_snapshot_test \
     rank_report_test tp_progress_test tp_guard_test argmax_guard greedy_reference_test \
     prompt_tail_test precision_test chain_test; do

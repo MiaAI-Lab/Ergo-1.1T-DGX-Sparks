@@ -22,22 +22,58 @@ profile() {
 stock=$(profile)
 mcg=$(profile ERGO_MCG=1)
 extra=$(profile ERGO_EXTENDED=1)
-[[ "$stock" == "0.17.0 mul1 524288 1 unset off"* ]]
-[[ "$mcg" == "0.17.0 mcg 262144 0 unset off"* ]]
-[[ "$extra" == "0.17.1 mul1 262144 0 0 off"* ]]
-[[ "$(profile ERGO_EXTENDED=1 ERGO_PREFIX=single-domain)" == "0.17.1 mul1 262144 0 0 single-domain"* ]]
-[[ "$(profile ERGO_EXTENDED=1 CONTEXT=131072)" == "0.17.1 mul1 131072 0 0 off"* ]]
+[[ "$stock" == "0.17.0 mul1 524288 1 unset off"* ]] || exit 1
+[[ "$mcg" == "0.17.0 mcg 262144 0 unset off"* ]] || exit 1
+[[ "$extra" == "0.17.1 mul1 262144 0 0 off"* ]] || exit 1
+[[ "$(profile ERGO_EXTENDED=1 ERGO_PREFIX=single-domain)" == "0.17.1 mul1 262144 0 0 single-domain"* ]] || exit 1
+[[ "$(profile ERGO_EXTENDED=1 CONTEXT=131072)" == "0.17.1 mul1 131072 0 0 off"* ]] || exit 1
 for invalid in ERGO_EXTENDED=2 ERGO_MCG=1 ERGO_PREFIX=unknown ZIG_VERSION=0.17.0; do
   if profile ERGO_EXTENDED=1 "$invalid" > /dev/null 2>&1; then echo "Unexpected success for $invalid" >&2; exit 1; fi
 done
 if profile ERGO_PREFIX=single-domain > /dev/null 2>&1; then echo "Missing extended build" >&2; exit 1; fi
 
+# The image label must survive a fresh checkout at a different path.
+mkdir other
+cp -R docker scripts patches other/
+[[ "$(cd other && profile ERGO_EXTENDED=1)" == "$extra" ]] || exit 1
+
+if (cd other && mv patches/engine-extended/9096-*.patch last.patch && profile ERGO_EXTENDED=1 >/dev/null 2>&1); then
+  echo 'Accepted an incomplete extended patch set' >&2
+  exit 1
+fi
+for invalid in CONTEXT=8192 TF_ERGO_DSPARK_FP8_KV=1 TF_ERGO_DSPARK_S8_KV=0 TF_ERGO_DSPARK_TAP_SHIFT=1 TF_ERGO_DSPARK_CAUSAL=0 TF_ERGO_DSPARK_WINDOW=32768; do
+  if profile ERGO_EXTENDED=1 ERGO_PREFIX=single-domain "$invalid" >/dev/null 2>&1; then exit 1; fi
+done
+
+# Check both directions when a user supplies an existing image.
+check_image() {
+  env -i PATH="$PATH" HOME="$HOME" ERGO_EXTENDED="$1" ERGO_MCG="$2" LABELS="$3" bash -euo pipefail -c '
+    source scripts/prepare.sh
+    docker() {
+      [[ "$1 $2" == "image inspect" ]] || return 1
+      echo "$LABELS"
+    }
+    PATCHES_HASH=abc
+    verify_image_profile
+  '
+}
+check_image 1 0 1:abc
+check_image 0 0 :
+check_image 0 1 0:legacy
+for labels in : 0:abc 1:stale; do
+  if check_image 1 0 "$labels" 2>/dev/null; then exit 1; fi
+done
+for legacy in 0 1; do
+  if check_image 0 "$legacy" 1:abc 2>/dev/null; then exit 1; fi
+done
+
 # An extended-only patch must invalidate exactly one image.
 files=(patches/engine-extended/*.patch)
-[[ ${#files[@]} == 93 ]]
+[[ ${#files[@]} == 93 ]] || exit 1
 printf '\n' >> "${files[0]}"
-[[ "$(profile)" == "$stock" && "$(profile ERGO_MCG=1)" == "$mcg" ]]
-[[ "$(profile ERGO_EXTENDED=1)" != "$extra" ]]
+[[ "$(profile)" == "$stock" && "$(profile ERGO_MCG=1)" == "$mcg" ]] || exit 1
+[[ "$(profile ERGO_EXTENDED=1)" != "$extra" ]] || exit 1
+grep -Fxq "!patches/series.sh" "$root/.dockerignore"
 for dir in engine engine-mul1 engine-extended; do
   grep -Fxq "!patches/$dir/**" "$root/.dockerignore"
 done

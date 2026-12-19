@@ -50,6 +50,16 @@ case "$ERGO_EXTENDED:$ERGO_MCG:$ERGO_PREFIX" in
       echo "ERGO_EXTENDED=1 requires Zig 0.17.1" >&2
       return 2
     fi
+    if [[ "$ERGO_PREFIX" == single-domain ]]; then
+      # Reject incompatible DSpark layouts before loading the checkpoint on all ranks.
+      if [[ ! "${CONTEXT:-262144}" =~ ^[1-9][0-9]{0,8}$ ]] || (( ${CONTEXT:-262144} < 65536 )) ||
+         [[ "${TF_ERGO_DSPARK_WINDOW:-65536}" != 65536 || "${TF_ERGO_DSPARK_CAUSAL:-1}" != 1 ||
+            "${TF_ERGO_DSPARK_S8_KV:-1}" != 1 || "${TF_ERGO_DSPARK_FP8_KV:-0}" != 0 ||
+            "${TF_ERGO_DSPARK_TAP_SHIFT:-0}" != 0 ]]; then
+        echo "Shared prefixes require context >= 65536 and the default causal DSpark 64K S8 layout" >&2
+        return 2
+      fi
+    fi
     # BF16 QKV needs more memory. Use the four-slot FP8 settings by default.
     CONTEXT="${CONTEXT:-262144}"
     TF_ERGO_KV5="${TF_ERGO_KV5:-0}"
