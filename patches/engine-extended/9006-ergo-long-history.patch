@@ -1,0 +1,32 @@
+--- a/zig/src/families/ergo/slot_prefix.zig
++++ b/zig/src/families/ergo/slot_prefix.zig
+@@ -101,13 +101,25 @@
+     fn match(c: *const Cache, entry: *const Entry, ids: []const u32, blocked: *bool) usize {
+         // Re-evaluate the final row even on exact replay, including sampling.
+         const end = @min(entry.ids.len, ids.len - 1);
+-        const min_match = @max(@as(usize, 32), entry.prompt_len -| 32);
++        // Small inputs retain the original policy. For long histories, allow
++        // an edited suffix only when the local and draft windows still fit.
++        const min_match = if (entry.prompt_len >= 2048)
++            (entry.prompt_len + 1) / 2
++        else
++            @max(@as(usize, 32), entry.prompt_len -| 32);
+         if (end < min_match) return 0;
+-        var at: usize = 0;
++        if (!std.mem.eql(u32, entry.ids[0..min_match], ids[0..min_match])) return 0;
++        // Compare the remainder in vectorizable blocks. Look for the exact
++        // first changed ID only in the first unequal or final short block.
++        var at = min_match;
++        const batch = 128;
++        while (end - at >= batch) : (at += batch) {
++            if (!std.mem.eql(u32, entry.ids[at..][0..batch], ids[at..][0..batch])) break;
++        }
+         while (at < end and entry.ids[at] == ids[at]) : (at += 1) {}
+-        if (at < min_match) return 0;
+         if (!intact(entry.highest, at, c.local_ring, c.local_window) or
+-            !intact(entry.highest, at, c.draft_ring, c.draft_window)) {
++            !intact(entry.highest, at, c.draft_ring, c.draft_window))
++        {
+             blocked.* = true;
+             return 0;
+         }

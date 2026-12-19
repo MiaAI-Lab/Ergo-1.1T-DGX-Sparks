@@ -1,0 +1,279 @@
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -84,6 +84,54 @@
+     diag: bool,
+     offset: ?usize = null,
+     layer: ?usize = null,
++    // 1 prints plan decisions and faults. 2 also fences the calling stream
++    // before cache lookup and after a successful submission, only in prefill.
++    probe: usize = 0,
++    main_stream: @FieldType(Stream, "handle") = std.mem.zeroes(@FieldType(Stream, "handle")),
++    chunk: usize = 0,
++    seq: usize = 0,
++
++    const Trace = struct {
++        tag: []const u8,
++        rows: usize,
++        n: usize,
++        k: usize,
++        out: cuda.cublaslt.DataType,
++        main: bool,
++        aligned: bool,
++
++        fn emit(t: Trace, g: *const Gemms, stage: []const u8, cached: ?bool, need: ?usize, fault_code: ?anyerror) void {
++            if (g.probe == 0 or g.offset == null) return;
++            std.debug.print("[ergo-lt] rank={d} chunk={d} offset={?d} layer={?d} seq={d} stage={s} tag={s} stream={s} rows={d} n={d} k={d} out={s} cached={?} entries={d} ws_need={?d} align256={} error={s}\n", .{
++                g.rank, g.chunk, g.offset, g.layer, g.seq, stage, t.tag, if (t.main) "main" else "other",
++                t.rows, t.n, t.k, @tagName(t.out), cached, g.plans.count(), need, t.aligned,
++                if (fault_code) |e| @errorName(e) else "-",
++            });
++        }
++
++        fn begin(t: Trace, g: *Gemms, s: Stream) !void {
++            if (g.probe == 0 or g.offset == null) return;
++            g.seq +%= 1;
++            if (g.probe != 2) return;
++            t.emit(g, "pre_sync", null, null, null);
++            s.synchronize() catch |e| {
++                t.emit(g, "pre_sync_error", null, null, e);
++                return e;
++            };
++        }
++
++        fn finish(t: Trace, g: *const Gemms, s: Stream, cached: bool, need: usize) !void {
++            if (g.probe != 2 or g.offset == null) return;
++            t.emit(g, "post_sync", cached, need, null);
++            s.synchronize() catch |e| {
++                t.emit(g, "post_sync_error", cached, need, e);
++                return e;
++            };
++            t.emit(g, "complete", cached, need, null);
++        }
++    };
++
++
+     const ws_bytes: usize = 32 << 20;
+
+     fn init(gpa: std.mem.Allocator, arena: *load_.Arena, rank: usize) !Gemms {
+@@ -94,6 +142,7 @@
+             .lt = lt,
+             .workspace = try arena.alloc(ws_bytes),
+             .rank = rank,
++            .probe = envUsizeDefault("TF_ERGO_LT_PROBE", 0),
+             .diag = envUsizeDefault("TF_ERGO_GEMM_DIAG", 0) == 1,
+         };
+     }
+@@ -115,41 +164,69 @@
+     }
+
+     pub fn run(g: *Gemms, s: Stream, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize, out: cuda.cublaslt.DataType) !void {
++        return g.runTagged("dense", s, x, w, y, rows, n, k, out);
++    }
++
++    pub fn runTagged(g: *Gemms, label: []const u8, s: Stream, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize, out: cuda.cublaslt.DataType) !void {
++        const trace = Trace{
++            .tag = label, .rows = rows, .n = n, .k = k, .out = out,
++            .main = s.handle == g.main_stream, .aligned = ((x | w | y | g.workspace) & 255) == 0,
++        };
++        try trace.begin(g, s);
+         const key = [3]u64{ rows, n, k | (@as(u64, @intCast(@backingInt(out))) << 40) };
+         const got = g.plans.getOrPut(g.gpa, key) catch |e| {
++            trace.emit(g, "cache_error", false, null, e);
+             g.failed(.cache, rows, n, k, .bf16, out, false, e);
+             return e;
+         };
+         if (!got.found_existing) {
++            trace.emit(g, "select", false, null, null);
+             got.value_ptr.* = cuda.cublaslt.Linear.initEpilogue(&g.lt, rows, n, k, out, ws_bytes, .none) catch |e| {
+                 g.plans.removeByPtr(got.key_ptr);
++                trace.emit(g, "plan_error", false, null, e);
+                 g.failed(.plan, rows, n, k, .bf16, out, false, e);
+                 return e;
+             };
+         }
++        const need = got.value_ptr.workspace_need;
++        if (!got.found_existing or g.probe == 2) trace.emit(g, "submit", got.found_existing, need, null);
+         got.value_ptr.run(x, w, y, g.workspace, ws_bytes, s.handle) catch |e| {
++            trace.emit(g, "execute_error", got.found_existing, need, e);
+             g.failed(.execute, rows, n, k, .bf16, out, got.found_existing, e);
+             return e;
+         };
++        try trace.finish(g, s, got.found_existing, need);
+     }
+
+     pub fn runInt8(g: *Gemms, s: Stream, x: u64, w: u64, y: u64, rows: usize, n: usize, k: usize) !void {
++        const trace = Trace{
++            .tag = "int8", .rows = rows, .n = n, .k = k, .out = .i32,
++            .main = s.handle == g.main_stream, .aligned = ((x | w | y | g.workspace) & 255) == 0,
++        };
++        try trace.begin(g, s);
+         const key = [3]u64{ rows, n, k | (@as(u64, 99) << 40) };
+         const got = g.plans.getOrPut(g.gpa, key) catch |e| {
++            trace.emit(g, "cache_error", false, null, e);
+             g.failed(.cache, rows, n, k, .i8, .i32, false, e);
+             return e;
+         };
+         if (!got.found_existing) {
++            trace.emit(g, "select", false, null, null);
+             got.value_ptr.* = cuda.cublaslt.Linear.initInt8(&g.lt, rows, n, k, ws_bytes) catch |e| {
+                 g.plans.removeByPtr(got.key_ptr);
++                trace.emit(g, "plan_error", false, null, e);
+                 g.failed(.plan, rows, n, k, .i8, .i32, false, e);
+                 return e;
+             };
+         }
++        const need = got.value_ptr.workspace_need;
++        if (!got.found_existing or g.probe == 2) trace.emit(g, "submit", got.found_existing, need, null);
+         got.value_ptr.run(x, w, y, g.workspace, ws_bytes, s.handle) catch |e| {
++            trace.emit(g, "execute_error", got.found_existing, need, e);
+             g.failed(.execute, rows, n, k, .i8, .i32, got.found_existing, e);
+             return e;
+         };
++        try trace.finish(g, s, got.found_existing, need);
+     }
+ };
+
+@@ -2459,6 +2536,11 @@
+         const m1: usize = rows - m0;
+         const m0_pad: usize = (m0 + 3) & ~@as(usize, 3);
+         const m1_pad: usize = (m1 + 3) & ~@as(usize, 3);
++        if (m.gemms.probe != 0 and m.gemms.offset != null) {
++            std.debug.print("[ergo-lt] rank={d} chunk={d} offset={?d} rows={d} m0={d} m1={d} dedup_rows={d} entries={d} mode={d}\n", .{
++                m.gemms.rank, m.gemms.chunk, m.gemms.offset, rows, m0, m1, m.pf_uniq_count, m.gemms.plans.count(), m.gemms.probe,
++            });
++        }
+         const qkv_xq0_ptr = m.b.normed;
+         const qkv_sc0_ptr = m.b.normed + ((m0_pad * H + 255) & ~@as(usize, 255));
+         const qkv_xq1_ptr = m.b.normed + m0 * H * 2;
+@@ -3243,7 +3325,7 @@
+                         }
+                     }
+                     {
+-                        try m.gemms.run(s, m.b.normed, L.gate_kernel_t, m.b.router_logits, m0a, cfg.num_experts, H, .f32);
++                        try m.gemms.runTagged("router_m0a", s, m.b.normed, L.gate_kernel_t, m.b.router_logits, m0a, cfg.num_experts, H, .f32);
+                         var a: Args = .{};
+                         a.add(m.b.router_logits);
+                         a.add(L.router_bias);
+@@ -3330,7 +3412,7 @@
+                     }
+                     if (do_prof) try pev[3].record(s);
+                     {
+-                        try m.gemms.run(s, m.b.normed + m0a * H * 2, L.gate_kernel_t, m.b.router_logits, m0b, cfg.num_experts, H, .f32);
++                        try m.gemms.runTagged("router_m0b", s, m.b.normed + m0a * H * 2, L.gate_kernel_t, m.b.router_logits, m0b, cfg.num_experts, H, .f32);
+                         var a: Args = .{};
+                         a.add(m.b.router_logits);
+                         a.add(L.router_bias);
+@@ -3531,7 +3613,7 @@
+                     }
+                     if (do_prof) try pev[3].record(s);
+                     {
+-                        try m.gemms.run(s, m.b.normed, L.gate_kernel_t, m.b.router_logits, m0, cfg.num_experts, H, .f32);
++                        try m.gemms.runTagged("router_m0", s, m.b.normed, L.gate_kernel_t, m.b.router_logits, m0, cfg.num_experts, H, .f32);
+                         var a: Args = .{};
+                         a.add(m.b.router_logits);
+                         a.add(L.router_bias);
+@@ -4151,7 +4233,7 @@
+                         }
+                     }
+                     {
+-                        try m.gemms.run(s, m.b.normed + m0 * H * 2, L.gate_kernel_t, m.b.router_logits, m1a, cfg.num_experts, H, .f32);
++                        try m.gemms.runTagged("router_m1a", s, m.b.normed + m0 * H * 2, L.gate_kernel_t, m.b.router_logits, m1a, cfg.num_experts, H, .f32);
+                         var a: Args = .{};
+                         a.add(m.b.router_logits);
+                         a.add(L.router_bias);
+@@ -4237,7 +4319,7 @@
+                         try m.comm.?.allReduce(partial_sh1_ptr, recv_sh1_ptr, m1 * H, .bf16, .sum, m.s_aux.handle);
+                     }
+                     {
+-                        try m.gemms.run(s, m.b.normed + (m0 + m1a) * H * 2, L.gate_kernel_t, m.b.router_logits, m1b, cfg.num_experts, H, .f32);
++                        try m.gemms.runTagged("router_m1b", s, m.b.normed + (m0 + m1a) * H * 2, L.gate_kernel_t, m.b.router_logits, m1b, cfg.num_experts, H, .f32);
+                         var a: Args = .{};
+                         a.add(m.b.router_logits);
+                         a.add(L.router_bias);
+@@ -4432,7 +4514,7 @@
+                         try m.comm.?.allReduce(partial_sh1_ptr, recv_sh1_ptr, m1 * H, .bf16, .sum, m.s_aux.handle);
+                     }
+                     {
+-                        try m.gemms.run(s, m.b.normed + m0 * H * 2, L.gate_kernel_t, m.b.router_logits, m1, cfg.num_experts, H, .f32);
++                        try m.gemms.runTagged("router_m1", s, m.b.normed + m0 * H * 2, L.gate_kernel_t, m.b.router_logits, m1, cfg.num_experts, H, .f32);
+                         var a: Args = .{};
+                         a.add(m.b.router_logits);
+                         a.add(L.router_bias);
+@@ -5391,7 +5473,7 @@
+                 }
+
+                 // Router(MB0) -> pick[0..m0), wts[0..m0) (disjoint from w_deq_slot0!)
+-                try m.gemms.run(s, m.b.normed, L.gate_kernel_t, m.b.router_logits, m0, cfg.num_experts, H, .f32);
++                try m.gemms.runTagged("router_m0", s, m.b.normed, L.gate_kernel_t, m.b.router_logits, m0, cfg.num_experts, H, .f32);
+                 {
+                     var a: Args = .{};
+                     a.add(m.b.router_logits);
+@@ -5468,7 +5550,7 @@
+                     } else {
+                         try m.runW8A8FusedPreQuant(s, m.b.ffn_act, w_deq_slot1, L.shared_down_t, m.b.partial + (sh_base_dyn + m0) * H * 2, m1a, H, v.shared_inter, false);
+                     }
+-                    try m.gemms.run(s, m.b.normed + m0 * H * 2, L.gate_kernel_t, m.b.router_logits + m0 * cfg.num_experts * 4, m1a, cfg.num_experts, H, .f32);
++                    try m.gemms.runTagged("router_m1a", s, m.b.normed + m0 * H * 2, L.gate_kernel_t, m.b.router_logits + m0 * cfg.num_experts * 4, m1a, cfg.num_experts, H, .f32);
+                     {
+                         var a: Args = .{};
+                         a.add(m.b.router_logits + m0 * cfg.num_experts * 4);
+@@ -5543,7 +5625,7 @@
+                         try m.comm.?.allReduce(m.b.partial + rows * H * 2, m.b.recv + rows * H * 2, rows * H, .bf16, .sum, m.s_aux.handle);
+                     }
+
+-                    try m.gemms.run(s, m.b.normed + m1b_off * H * 2, L.gate_kernel_t, m.b.router_logits + m1b_off * cfg.num_experts * 4, m1b, cfg.num_experts, H, .f32);
++                    try m.gemms.runTagged("router_m1b", s, m.b.normed + m1b_off * H * 2, L.gate_kernel_t, m.b.router_logits + m1b_off * cfg.num_experts * 4, m1b, cfg.num_experts, H, .f32);
+                     {
+                         var a: Args = .{};
+                         a.add(m.b.router_logits + m1b_off * cfg.num_experts * 4);
+@@ -5717,7 +5799,7 @@
+                 }
+
+                 // Router(MB1) -> pick[m0..rows), wts[m0..rows) (overlaps with shared AR startup!)
+-                try m.gemms.run(s, m.b.normed + m0 * H * 2, L.gate_kernel_t, m.b.router_logits + m0 * cfg.num_experts * 4, m1, cfg.num_experts, H, .f32);
++                try m.gemms.runTagged("router_m1", s, m.b.normed + m0 * H * 2, L.gate_kernel_t, m.b.router_logits + m0 * cfg.num_experts * 4, m1, cfg.num_experts, H, .f32);
+                 {
+                     var a: Args = .{};
+                     a.add(m.b.router_logits + m0 * cfg.num_experts * 4);
+@@ -6884,7 +6966,7 @@
+                     const rf = if (rows == 1) m.f_router_gemv1 else if (rows <= 4) m.f_router_gemv4 else m.f_router_gemv9;
+                     try cuda.launch.launch(rf, .{ .grid = .{ .x = u(cfg.num_experts), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+                 } else {
+-                    try m.gemms.run(s, m.b.normed, L.gate_kernel_t, m.b.router_logits, rows, cfg.num_experts, H, .f32);
++                    try m.gemms.runTagged("router_rows", s, m.b.normed, L.gate_kernel_t, m.b.router_logits, rows, cfg.num_experts, H, .f32);
+                 }
+                 const use_plan_dec_pre = !fast_prompt and fast_spec and rows >= 17;
+                 const use_plan32_pre = use_plan_dec_pre and m.dec_plan32 and !use_hs_np;
+@@ -8197,6 +8279,11 @@
+     pub fn prefillChunk(m: *Model, s: Stream, slot: u32, p0: usize, tokens: []const i64, head_mode: HeadMode) !void {
+         if (tokens.len == 0 or tokens.len > MAX_ROWS) return error.BadRows;
+         m.gemms.offset = p0;
++        if (m.gemms.probe != 0) {
++            m.gemms.main_stream = s.handle;
++            m.gemms.chunk +%= 1;
++            m.gemms.seq = 0;
++        }
+         defer m.gemms.offset = null;
+         var fallback_pf: PrefillStage = undefined;
+         var pf_slot: u8 = 0;
+--- a/zig/src/families/ergo/dspark.zig
++++ b/zig/src/families/ergo/dspark.zig
+@@ -772,7 +772,8 @@
+         const m = dr.m;
+         const H = m.w.cfg.hidden_size;
+         const local_H = H / m.w.world;
+-        try m.gemms.run(
++        try m.gemms.runTagged(
++            "dspark_fc",
+             s,
+             dr.tapbuf + row_off * NUM_TAPS * H * 2,
+             w_fc,
+@@ -847,7 +848,7 @@
+         const rope_cs_use = (if (pos_buf == m.b.pos) m.b.rope_cs else dr.rope_cs) + row_off * 64 * 8;
+         for (0..NUM_LAYERS) |li| {
+             const L = dr.layers[li];
+-            try m.gemms.run(s, dr.ctx_h + row_off * H * 2, w_wkv[li], dr.ctx_kv, n_rows, 2 * local_kv, H, .bf16);
++            try m.gemms.runTagged("dspark_wkv", s, dr.ctx_h + row_off * H * 2, w_wkv[li], dr.ctx_kv, n_rows, 2 * local_kv, H, .bf16);
+             var a: Args = .{};
+             a.add(dr.ctx_kv);
+             a.add(@as(u64, 0));

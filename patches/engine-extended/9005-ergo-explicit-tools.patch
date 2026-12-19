@@ -1,0 +1,637 @@
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -275,7 +275,7 @@
+     cx.named_effort = if (input.prompt == null) fields_mod.namedEffort(asked, srv.effort_levels) else null; // a raw prompt has no template
+     cx.clear_thinking = fields_mod.flag(f, "clear_thinking");
+     cx.template_fields = f;
+-    try srv.admitToolChoice(cx, f, input.tools.len > 0); // before the prompt renders: nothing to undo
++    try srv.admitToolChoice(cx, f, input.tools); // before the prompt renders: nothing to undo
+     const rendered = try prompt_mod.prepare(srv, cx, input, thinking, effort);
+     if (gone.check()) return error.Cancelled;
+     if (rendered.ids.len == 0) return cx.refuse("rendered prompt is empty");
+@@ -423,7 +423,7 @@
+     if (srv.recipients and input.prompt == null) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools, prepared.reasoning);
+     const result: Failure!Reply = blk: {
+         if (sink) |s| if (s.begin) |begin| begin(s.ctx, prepared.prompt_len) catch break :blk error.Cancelled;
+-        if (sink != null and input.tools.len > 0 and srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(srv)) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;
++        if (sink != null and input.tools.len > 0 and !reply_text.isErgo(srv.markers) and srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(srv)) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;
+         gen.loop(gone) catch |e| break :blk e;
+         break :blk gen.finish(cx, prepared.prompt_len, received, prepared.thinking, prepared.reasoning, effort, prepared.sampled, prepared.drafts);
+     };
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -90,10 +90,25 @@
+         return g.grammar.ends(g.ignore_eos, g.ends, t);
+     }
+
++    fn legacyTools(g: *const Generation) []const Value {
++        return if (reply_text.isErgo(g.srv.markers)) &.{} else g.tools;
++    }
++
++    /// Emit ordinary prose immediately. Hold a possible Ergo opener and its tail
++    /// until attachCalls has classified the whole envelope for both JSON and SSE.
++    fn ergoProse(answer: []const u8, finished: bool) []const u8 {
++        const tag = "<ctrl3>";
++        const end = reply_text.findTag(answer, 0, tag) orelse {
++            if (finished) return answer;
++            return reply_text.heldBack(answer[0 .. answer.len - reply_text.partialTag(answer, tag)], true);
++        };
++        return reply_text.heldBack(answer[0..end], true);
++    }
++
+     /// Whether the route's own tool parser would find a call, or a refused envelope, in `text` taken as the answer.
+     fn callIn(g: *const Generation, text: []const u8) Allocator.Error!bool {
+         if (g.tools.len == 0) return false;
+-        const parsed = try tool_parse.parse(g.a, try tool_lfm2.dsml(g.a, text, g.tools, true), g.tools, null);
++        const parsed = try tool_parse.parseFor(g.a, try tool_lfm2.dsml(g.a, text, g.legacyTools(), true), g.tools, null, g.srv.markers);
+         return parsed.calls != null or parsed.rejected_envelopes > 0;
+     }
+
+@@ -106,7 +121,7 @@
+     /// Close a tool call left open at the model end token, except when another stop condition ended the reply.
+     fn closeCall(g: *const Generation, text: []const u8) Allocator.Error![]const u8 {
+         const t = g.collected.items;
+-        if (g.tools.len == 0 or t.len == 0 or !g.eos(t[t.len - 1])) return "";
++        if (g.legacyTools().len == 0 or t.len == 0 or !g.eos(t[t.len - 1])) return "";
+         return tool_parse.closeCall(g.a, text, g.tools);
+     }
+
+@@ -166,21 +181,21 @@
+         if (g.srv.text.vtable.format == .kimi) return @import("chat_kimi.zig").stream(g, sink);
+         if (@import("chat_inkling2.zig").enabled(g.srv)) return @import("chat_inkling2.zig").stream(g, sink);
+         const raw_visible = g.stops.visible(all, true);
+-        const text = try @import("tool_minimax.zig").dsml(g.a, raw_visible, g.tools); // MiniMax-M3's calls as DSML
++        const text = try @import("tool_minimax.zig").dsml(g.a, raw_visible, g.legacyTools()); // MiniMax-M3's calls as DSML
+         var answer = text;
+         var thought: []const u8 = "";
+         if (g.thinking or g.recipient != null) {
+             const split = if (g.recipient) |*r| try r.split(g.a, text, .streaming) else blk: {
+                 const original_close = try g.visible.closeOf(g.a, reply_text.decodeText, g.srv.text, g.srv.close_id);
+-                const close = try @import("tool_minimax.zig").closeAfterRewrite(g.a, raw_visible, g.tools, original_close);
++                const close = try @import("tool_minimax.zig").closeAfterRewrite(g.a, raw_visible, g.legacyTools(), original_close);
+                 break :blk try reply_text.splitThinkingAt(g.a, text, false, g.srv.markers, close);
+             };
+             thought = g.streamed_reasoning.after(reply_text.pyStrip(split.reasoning), true); // the whole reply strips it
+             if (thought.len > 0) try g.streamed_reasoning.set(g.a, reply_text.pyStrip(split.reasoning), thought);
+             answer = split.answer;
+         }
+-        answer = try tool_lfm2.dsml(g.a, answer, g.tools, false); // the answer only, so a call the reasoning mentions is not made
+-        const shown = if (g.calls != null) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers)) else answer;
++        answer = try tool_lfm2.dsml(g.a, answer, g.legacyTools(), false); // the answer only, so a call the reasoning mentions is not made
++        const shown = if (g.tools.len > 0 and reply_text.isErgo(g.srv.markers)) ergoProse(answer, false) else if (g.calls != null) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers)) else answer;
+         const vis = reply_text.heldBack(if (g.srv.info.capability(.reasoning)) reply_text.streamingVisible(shown) else shown, g.calls != null);
+         const copied = @intFromPtr(vis.ptr) >= @intFromPtr(g.hidden.items.ptr) and @intFromPtr(vis.ptr) <= @intFromPtr(g.hidden.items.ptr) + g.hidden.items.len;
+         const delta = g.streamed.after(vis, !copied);
+@@ -345,9 +360,9 @@
+         const inkling = @import("chat_inkling2.zig").enabled(g.srv);
+         const native: ?@import("native_reply.zig").Result = if (g.srv.text.vtable.format == .kimi) try @import("chat_kimi.zig").read(g, content_tokens, true) else if (inkling) try @import("chat_inkling2.zig").read(g, content_tokens, true) else null;
+         const raw_visible = g.stops.visible(raw, false);
+-        const visible = if (native) |n| n.content else try @import("tool_minimax.zig").dsml(a, raw_visible, g.tools);
++        const visible = if (native) |n| n.content else try @import("tool_minimax.zig").dsml(a, raw_visible, g.legacyTools());
+         const close_at: ?reply_text.Close = if (native == null and g.thinking)
+-            try @import("tool_minimax.zig").closeAfterRewrite(a, raw_visible, g.tools, try reply_text.closeWhere(a, reply_text.decodeText, g.srv.text, content_tokens, g.srv.close_id))
++            try @import("tool_minimax.zig").closeAfterRewrite(a, raw_visible, g.legacyTools(), try reply_text.closeWhere(a, reply_text.decodeText, g.srv.text, content_tokens, g.srv.close_id))
+         else
+             null;
+         const call_tail = answerTail(visible, g.srv.markers, close_at);
+@@ -370,7 +385,7 @@
+             content = h.content;
+             reasoning = h.reasoning;
+         }
+-        if (native == null) content = try tool_lfm2.dsml(a, content, g.tools, true);
++        if (native == null) content = try tool_lfm2.dsml(a, content, g.legacyTools(), true);
+         // Recovery only when reasoning was asked: no tools, no grammar; the unclosed-think EOS text becomes content.
+         const recovered = g.recover and g.thinking and reasons and reasoning != null and
+             reply_text.pyStrip(content).len == 0 and
+@@ -387,7 +402,7 @@
+             const thought = g.streamed_reasoning.text.items;
+             if (reasoning) |r| if (std.mem.startsWith(u8, r, thought) and r.len > thought.len)
+                 try g.emit(sink, try deltaOf(a, "reasoning_content", r[thought.len..]));
+-            const shown = if (g.calls != null) try tool_stream.endProse(a, content, if (read) content else text, g.tools, reason, g.single) else content;
++            const shown = if (g.tools.len > 0 and reply_text.isErgo(g.srv.markers)) ergoProse(content, true) else if (g.calls != null) try tool_stream.endProse(a, content, if (read) content else text, g.tools, reason, g.single) else content;
+             const sent = g.streamed.text.items;
+             const rest = if (std.mem.startsWith(u8, shown, sent) and shown.len > sent.len) shown[sent.len..] else "";
+             if (rest.len > 0) try g.emit(sink, .{ .string = rest });
+--- a/zig/src/server/cortheon/loop.zig
++++ b/zig/src/server/cortheon/loop.zig
+@@ -51,7 +51,7 @@
+         t.rounds += 1;
+         completion += reply.completion_tokens;
+         reasoning += reply.reasoning_tokens;
+-        const parsed = if (reply.native_tool_format) tool_parse.Parsed{ .content = reply.content, .calls = reply.native_calls } else try tool_parse.parse(a, reply.content, input.tools, null);
++        const parsed = if (reply.native_tool_format) tool_parse.Parsed{ .content = reply.content, .calls = reply.native_calls } else try tool_parse.parseFor(a, reply.content, input.tools, null, srv.markers);
+         var server: std.ArrayList(Value) = .empty;
+         var client = false;
+         if (parsed.calls) |calls| for (calls) |c| {
+--- a/zig/src/server/logprob_parts.zig
++++ b/zig/src/server/logprob_parts.zig
+@@ -220,7 +220,17 @@
+         if (at < visible.len) try ranges.append(a, .{ .start = at, .end = at + r.len, .channel = .reasoning, .open = !closed });
+     };
+     const calls_at = if (prose_end < visible.len) resume_at else answer_at;
+-    if (shown.calls) |count| if (shown.tools.len > 0) try toolRanges(a, visible[calls_at..], shown.tools, count, calls_at, &ranges);
++    if (shown.calls) |count| if (shown.tools.len > 0) {
++        if (rt.isErgo(srv.markers)) {
++            const scan = try tp.ergoCalls(a, visible[calls_at..], shown.tools);
++            for (scan.accepted, 0..) |item, index| try ranges.append(a, .{
++                .start = calls_at + item.env.start,
++                .end = calls_at + item.env.end,
++                .channel = if (index < count) .tool else .dropped,
++                .index = if (index < count) index else 0,
++            });
++        } else try toolRanges(a, visible[calls_at..], shown.tools, count, calls_at, &ranges);
++    };
+     const held = ranges.items.len;
+     var cursor = answer_at;
+     var wanted: usize = 0;
+--- a/zig/src/server/logprob_parts_test.zig
++++ b/zig/src/server/logprob_parts_test.zig
+@@ -369,3 +369,25 @@
+         try std.testing.expectEqual(@as(usize, 0), events.list.items.len);
+     }
+ }
++
++test "logprob combinations: Ergo marks only accepted native envelopes as tool rows" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var text: fixture.Text = .{};
++    var backend: fixture.Script = .{ .reply = &.{} };
++    var srv = try root.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), named, null);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    const native = "<ctrl3>{\"name\":\"f\",\"arguments\":{}}<ctrl4>";
++    const reply = call ++ native;
++    const ids = (try tokens(a, reply))[0..reply.len];
++    const rows = try a.alloc(api.LogprobRow, ids.len);
++    for (rows, ids) |*row, id| row.* = .{ .token = id, .logprob = -1 };
++    const tools = (try parse(a, tools_json)).array;
++    const parsed = try @import("tool_parse.zig").parseFor(a, reply, tools, 1, srv.markers);
++    var cx: errors.Cx = .{ .a = a };
++    const lp = try @import("logprob_parts.zig").project(srv, &cx, .{ .tokens = ids, .rows = rows, .thinking = false, .stops = .{ .strings = &.{} } }, parsed.content, null, tools, parsed.calls, .entries);
++    try std.testing.expectEqualStrings(call, try spell(a, lp.get("content").?));
++    try std.testing.expectEqualStrings(native, try spell(a, lp.get("tool_calls").?.array[0].get("content").?));
++}
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -455,7 +455,7 @@
+
+     /// The one-call policy on a streamed delta: text filtered, tool_calls dropped; null when nothing is left.
+     fn policyDelta(r: *Run, delta: Value) Allocator.Error!?Value {
+-        if (!r.plan.policy.single) return if (delta.truthy()) delta else null;
++        if (!r.plan.policy.single or @import("reply_text.zig").isErgo(r.srv.markers)) return if (delta.truthy()) delta else null;
+         if (delta == .string) {
+             const t = try r.plan.policy.text(r.a, delta.string);
+             return if (t.len > 0) Value{ .string = t } else null;
+--- a/zig/src/server/openai_calls.zig
++++ b/zig/src/server/openai_calls.zig
+@@ -22,19 +22,20 @@
+         try complete(r, reply, kept, reply.native_cut_call);
+         return if (@import("chat_inkling2.zig").enabled(r.srv)) try numbered(r, kept) else kept;
+     }
+-    const parsed = try tool_parse.parse(r.a, reply.content, tools, r.plan.policy.maxCalls());
++    const ergo = @import("reply_text.zig").isErgo(r.srv.markers);
++    const parsed = try tool_parse.parseFor(r.a, reply.content, tools, r.plan.policy.maxCalls(), r.srv.markers);
+     if (parsed.rejected_envelopes > 0) {
+         log.line("warning: kept {d} malformed or unoffered tool envelopes as content", .{parsed.rejected_envelopes});
+         r.srv.metrics.keptToolCalls(r.srv.io, parsed.kept_unoffered, parsed.kept_malformed);
+         if (reply.runtime == .object) try reply.runtime.object.put(r.a, "kept_tool_calls", try keptBlock(r.a, parsed));
+     }
+     // max_tokens cut a call the stream had begun: the whole reply returns it cut too, as the stream did (#1238)
+-    const cut = if (!r.plan.policy.single and std.mem.eql(u8, reply.finish_reason, "length")) try tool_stream.cutCalls(r.a, reply.content, tools) else null;
++    const cut = if (!ergo and !r.plan.policy.single and std.mem.eql(u8, reply.finish_reason, "length")) try tool_stream.cutCalls(r.a, reply.content, tools) else null;
+     if (cut != null) reply.content = try @import("reply_text.zig").cutProse(r.a, reply.content);
+     const found = cut orelse parsed.calls;
+     const cut_call: ?*json.Object = if (cut) |list| if (list.len > 0) list[list.len - 1].object else null else null;
+     const calls = (if (r.turn != null) cortheon.clientCalls(found) else found) orelse {
+-        if (r.plan.policy.single or parsed.calls != null) reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
++        if (ergo) reply.content = parsed.content else if (r.plan.policy.single or parsed.calls != null) reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
+         return null;
+     };
+     if (cut != null) {
+@@ -42,7 +43,7 @@
+         try complete(r, reply, returned, cut_call);
+         return returned;
+     }
+-    reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
++    reply.content = if (ergo) parsed.content else try r.plan.policy.parsedContent(r.a, parsed.content);
+     reply.finish_reason = finished(reply.finish_reason);
+     if (r.plan.policy.single) reply.tool_calls_streamed = false;
+     const returned = try numbered(r, if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls);
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -69,6 +69,10 @@
+     return findTag(text, 0, tag);
+ }
+
++pub fn isErgo(m: Markers) bool {
++    return std.mem.eql(u8, m.close, ergo_markers.close);
++}
++
+ pub fn isChannel(m: Markers) bool {
+     return std.mem.eql(u8, m.close, channel_markers.close);
+ }
+@@ -122,7 +126,9 @@
+
+ /// As `splitThinking`, but the close marker is the model's own close token: the reasoning ends at that token's bytes.
+ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Markers, close: Close) Allocator.Error!Split {
+-    const o = openersOf(m);
++    // Ergo's template closes reasoning with <ctrl2> before the first tool.
++    // A quoted call inside reasoning must stay there, even on an early stop.
++    const o: Openers = if (isErgo(m)) .{ .calls = &.{}, .leads = &.{} } else openersOf(m);
+     var text = full;
+     var at: ?usize = switch (close) {
+         .spelled, .pending => null,
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -308,9 +308,15 @@
+     }
+
+     /// A required or named tool_choice with no token grammar: refused before any prompt work (chat.prepare).
+-    pub fn admitToolChoice(srv: *Server, cx: *Cx, f: Value, has_tools: bool) errors.Refused!void {
++    pub fn admitToolChoice(srv: *Server, cx: *Cx, f: Value, tools: []const Value) errors.Refused!void {
++        if (tools.len == 0) return;
+         const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
+-        if (has_tools and required and !srv.info.capability(.structures)) return cx.fail(.request, "backend '{s}' cannot enforce tool_choice \"required\" or a named function: it has no token grammar support; send \"auto\" or \"none\"", .{srv.backendName()});
++        // Generic grammars constrain <tool_call>, not Ergo's <ctrl3> envelope.
++        if (reply_text.isErgo(srv.markers)) {
++            if (required) return cx.fail(.request, "backend '{s}' cannot enforce tool_choice required or a named function with Ergo's tool markers", .{srv.backendName()});
++            if (tool_grammar.autoWanted(tools, false)) return cx.fail(.request, "backend '{s}' cannot enforce strict=true with Ergo's tool markers", .{srv.backendName()});
++        }
++        if (required and !srv.info.capability(.structures)) return cx.fail(.request, "backend '{s}' cannot enforce tool_choice \"required\" or a named function: it has no token grammar support; send \"auto\" or \"none\"", .{srv.backendName()});
+     }
+
+     /// The grammar a request asks for, or its refusal when the engine cannot enforce it.
+@@ -320,8 +326,9 @@
+         const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
+         const one_call = if (f.get("tool_call_single")) |x| x.truthy() else false;
+         const all = has_tools and !required and (tool_grammar.autoAllEnv() catch return cx.fail(.server, "invalid TF_DSV41_TOOL_GRAMMAR: expected 0 or 1", .{}));
++        if (has_tools and (required or reply_text.isErgo(srv.markers))) try srv.admitToolChoice(cx, f, tools);
++        if (all and reply_text.isErgo(srv.markers)) return cx.refuse("TENSORFOLD_TOOL_GRAMMAR cannot enforce strict tools with Ergo's tool markers");
+         if (has_tools and required) {
+-            try srv.admitToolChoice(cx, f, has_tools);
+             request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
+         } else if (has_tools and srv.info.capability(.structures) and tool_grammar.autoWanted(tools, all) and srv.grammarCompiler() != null) {
+             // auto with a strict tool (any, TENSORFOLD_TOOL_GRAMMAR=1): text or calls; no grammar library, no grammar
+--- a/zig/src/server/tool_choice_early_test.zig
++++ b/zig/src/server/tool_choice_early_test.zig
+@@ -77,7 +77,9 @@
+     const srv = try open(&engine);
+     defer srv.deinit();
+     const choices = [_][]const u8{ "\"required\"", "{\"type\":\"function\",\"function\":{\"name\":\"lookup\"}}" };
+-    for (choices) |choice| for ([_]bool{ false, true }) |stream| {
++    const rt = @import("reply_text.zig");
++    for ([_]rt.Markers{ srv.markers, rt.ergo_markers }) |markers| for (choices) |choice| for ([_]bool{ false, true }) |stream| {
++        srv.markers = markers;
+         renders = 0;
+         var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
+         var got: Got = .{};
+@@ -113,3 +115,43 @@
+         try t.expect(prepared.request.structure == null); // no grammar: unconstrained, as today
+     }
+ }
++
++test "tool choice admission: Ergo refuses auto strict without native grammar before render, none still works" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var engine: NoGrammar = .{};
++    const srv = try open(&engine);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    const Gone = struct {
++        pub fn check(_: @This()) bool {
++            return false;
++        }
++    };
++    for ([_][]const u8{ "\"auto\"", "\"none\"" }) |choice| for ([_]bool{ false, true }) |stream| {
++        renders = 0;
++        var cx: Cx = .{ .a = a };
++        const request = try body(a, choice, stream);
++        try request.get("tools").?.array[0].get("function").?.object.put(a, "strict", .{ .bool = true });
++        const p = try openai.plan(srv, &cx, true, request, null, true);
++        const result = chat.prepare(srv, &cx, p.input, Gone{});
++        if (std.mem.eql(u8, choice, "\"none\"")) {
++            const prepared = try result;
++            defer srv.release(prepared.preparing, prepared.request);
++            try t.expect(renders > 0);
++        } else {
++            if (result) |prepared| srv.release(prepared.preparing, prepared.request) else |_| {}
++            try t.expectError(error.Refused, result);
++            try t.expect(cx.kind == .request and std.mem.indexOf(u8, cx.message, "strict") != null);
++            var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
++            var got: Got = .{};
++            defer got.deinit();
++            openai.run(srv, a, got.out(), .{ .conn = &conn }, true, request);
++            try t.expectEqual(@as(u16, 400), got.status);
++            try t.expect(std.mem.indexOf(u8, got.body, "strict") != null);
++            try t.expectEqual(@as(usize, 0), got.events.items.len);
++            try t.expectEqual(@as(usize, 0), renders);
++        }
++    };
++}
+--- a/zig/src/server/tool_json_close.zig
++++ b/zig/src/server/tool_json_close.zig
+@@ -1,7 +1,7 @@
+ //! A legacy envelope closer outside a JSON-led payload's strings, retained between stream feeds.
+ const std = @import("std");
+
+-const tag = "</tool_call>";
++const legacy_tag = "</tool_call>";
+
+ pub const Closer = struct {
+     at: usize,
+@@ -11,6 +11,10 @@
+
+     /// The closer's start in `text` (the reply so far), or null until it has arrived whole.
+     pub fn next(c: *Closer, text: []const u8) ?usize {
++        return c.nextTag(text, legacy_tag, true);
++    }
++
++    fn nextTag(c: *Closer, text: []const u8, comptime tag: []const u8, comptime ci: bool) ?usize {
+         if (c.json == null) {
+             while (c.at < text.len and (text[c.at] == ' ' or text[c.at] == '\t' or text[c.at] == '\r' or text[c.at] == '\n')) c.at += 1;
+             if (c.at >= text.len) return null; // nothing to decide on yet
+@@ -18,7 +22,7 @@
+         }
+         if (!c.json.?) {
+             // not JSON: the first closer anywhere; a feed resumes where a partial closer may begin
+-            if (std.ascii.findIgnoreCasePos(text, c.at, tag)) |at| return at;
++            if (if (ci) std.ascii.findIgnoreCasePos(text, c.at, tag) else std.mem.indexOfPos(u8, text, c.at, tag)) |at| return at;
+             c.at = @max(c.at, text.len -| (tag.len - 1));
+             return null;
+         }
+@@ -38,13 +42,18 @@
+                 const rest = text[c.at..];
+                 // a closer cut by the feed's end is looked at again with the next feed, not stepped over
+                 if (rest.len < tag.len) {
+-                    if (std.ascii.startsWithIgnoreCase(tag, rest)) return null;
+-                } else if (std.ascii.startsWithIgnoreCase(rest, tag)) return c.at;
++                    if (if (ci) std.ascii.startsWithIgnoreCase(tag, rest) else std.mem.startsWith(u8, tag, rest)) return null;
++                } else if (if (ci) std.ascii.startsWithIgnoreCase(rest, tag) else std.mem.startsWith(u8, rest, tag)) return c.at;
+             }
+         }
+         return null;
+     }
+ };
++
++pub fn findErgo(text: []const u8, at: usize) ?usize {
++    var closer: Closer = .{ .at = at };
++    return closer.nextTag(text, "<ctrl4>", false);
++}
+
+ pub fn find(text: []const u8, at: usize) ?usize {
+     var closer: Closer = .{ .at = at };
+--- a/zig/src/server/tool_parse.zig
++++ b/zig/src/server/tool_parse.zig
+@@ -57,6 +57,10 @@
+
+ /// (start, end, payload) of each tool-call block in order; a block inside an earlier one is part of it.
+ pub fn envelopes(a: Allocator, text: []const u8) Allocator.Error![]Envelope {
++    return scanEnvelopes(a, text, false);
++}
++
++fn scanEnvelopes(a: Allocator, text: []const u8, ergo: bool) Allocator.Error![]Envelope {
+     var kept: std.ArrayList(Envelope) = .empty;
+     var pos: usize = 0;
+     var code: reply_code.Scanner = .{};
+@@ -95,7 +99,7 @@
+                 no_gemma = true;
+             }
+             if (!no_ergo and std.mem.startsWith(u8, text[s..], "<ctrl3>")) {
+-                if (find(text, "<ctrl4>", s + 7)) |e| {
++                if (if (ergo) tool_json_close.findErgo(text, s + 7) else find(text, "<ctrl4>", s + 7)) |e| {
+                     if (bounds.openedBefore(text, s + 7, e, "<ctrl3>", false, &code)) |n| {
+                         break :blk .{ .start = s, .end = n, .payload = "", .complete = false };
+                     }
+@@ -121,6 +125,73 @@
+         } else pos = s + 1;
+     }
+     return kept.items;
++}
++
++/// Ergo's template emits a JSON object in an explicit <ctrl3>...<ctrl4> envelope.
++/// Never infer a call from prose, fenced examples, aliases or another family's syntax.
++pub fn parseFor(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?usize, markers: reply_text.Markers) Allocator.Error!Parsed {
++    if (!reply_text.isErgo(markers)) return parse(a, text, tools, max_calls);
++    const scan = try ergoCalls(a, text, tools);
++    var calls: std.ArrayList(Value) = .empty;
++    var residue: std.ArrayList(u8) = .empty;
++    var cursor: usize = 0;
++    for (scan.accepted) |item| {
++        try residue.appendSlice(a, text[cursor..item.env.start]);
++        cursor = item.env.end;
++        if (max_calls) |max| if (calls.items.len >= max) continue;
++        // ergoPayload has already checked all arguments for finite numbers.
++        try calls.append(a, (try openaiCall(a, item.call.name, item.call.arguments)).?);
++    }
++    if (cursor != 0) try residue.appendSlice(a, text[cursor..]);
++    return .{
++        .content = if (calls.items.len == 0) text else strip(residue.items),
++        .calls = if (calls.items.len == 0) null else calls.items,
++        .rejected_envelopes = scan.unoffered + scan.malformed,
++        .kept_unoffered = scan.unoffered,
++        .kept_malformed = scan.malformed,
++        .unoffered_names = scan.names,
++    };
++}
++
++const ErgoItem = struct { env: Envelope, call: Call };
++const ErgoScan = struct {
++    accepted: []const ErgoItem = &.{},
++    names: []const []const u8 = &.{},
++    unoffered: usize = 0,
++    malformed: usize = 0,
++};
++
++/// Use exactly the same accepted ranges for tool responses and logprob rows.
++pub fn ergoCalls(a: Allocator, text: []const u8, tools: []const Value) Allocator.Error!ErgoScan {
++    if (tools.len == 0 or reply_text.findTag(text, 0, "<ctrl3>") == null) return .{};
++    var known: std.StringHashMapUnmanaged(void) = .empty;
++    for (tools) |tool| try known.put(a, try tool_specs.toolName(a, tool), {});
++    var accepted: std.ArrayList(ErgoItem) = .empty;
++    var names: std.ArrayList([]const u8) = .empty;
++    var unoffered: usize = 0;
++    var malformed: usize = 0;
++    for (try scanEnvelopes(a, text, true)) |env| {
++        if (!env.complete or !std.mem.startsWith(u8, text[env.start..], "<ctrl3>")) continue;
++        const candidate = try ergoPayload(a, env.payload) orelse {
++            malformed += 1;
++            continue;
++        };
++        if (!known.contains(candidate.name)) {
++            unoffered += 1;
++            try keepName(a, &names, candidate.name);
++            continue;
++        }
++        try accepted.append(a, .{ .env = env, .call = candidate });
++    }
++    return .{ .accepted = accepted.items, .names = names.items, .unoffered = unoffered, .malformed = malformed };
++}
++
++fn ergoPayload(a: Allocator, block: []const u8) Allocator.Error!?Call {
++    const obj = try tool_params.parseObject(a, block) orelse return null;
++    const name = obj.strField("name") orelse return null;
++    const args = obj.get("arguments") orelse return null;
++    if (name.len == 0 or args != .object or !tool_params.finite(args)) return null;
++    return .{ .name = name, .arguments = args };
+ }
+
+ /// ``parse_tool_calls_from_content``: the reply's content and its calls (null when it makes none).
+--- a/zig/src/server/tool_parse_test.zig
++++ b/zig/src/server/tool_parse_test.zig
+@@ -597,3 +597,53 @@
+ test {
+     _ = @import("tool_parse_visibility_test.zig");
+ }
++
++test "Ergo parses only an exact offered name and object arguments in its own complete envelope" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"strict\":true,\"parameters\":{\"type\":\"object\",\"required\":[\"q\"]}}}]")).ok.array;
++    const bare = "{\"name\":\"lookup\",\"arguments\":{}}";
++    const call = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"ok\"}}<ctrl4>";
++    const marker = @import("reply_text.zig").ergo_markers;
++    for ([_][]const u8{
++        bare,
++        "```json\n" ++ bare ++ "\n```",
++        "<tool_call>" ++ bare ++ "</tool_call>",
++        "<ctrl3>{\"name\":\"LOOKUP\",\"arguments\":{}}<ctrl4>",
++        "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":1e999}}<ctrl4>",
++        "<ctrl3>{\"name\":\"lookup\",\"args\":{}}<ctrl4>",
++        "<ctrl3>{\"name\":\"lookup\",\"arguments\":[]}<ctrl4>",
++        "<ctrl3>" ++ bare,
++        "`" ++ call ++ "`",
++    }) |text| {
++        const result = try tool_parse.parseFor(a, text, tools, null, marker);
++        try std.testing.expect(result.calls == null);
++        try std.testing.expectEqualStrings(text, result.content);
++    }
++    const quoted = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"<ctrl4> and <ctrl3>\"}}<ctrl4>";
++    const inside = try tool_parse.parseFor(a, quoted, tools, null, marker);
++    try std.testing.expect(inside.calls != null and inside.calls.?.len == 1);
++    const parallel = try tool_parse.parseFor(a, call ++ call, tools, null, marker);
++    try std.testing.expectEqual(@as(usize, 2), parallel.calls.?.len);
++    const single = try tool_parse.parseFor(a, call ++ call, tools, 1, marker);
++    try std.testing.expectEqual(@as(usize, 1), single.calls.?.len);
++    try std.testing.expect((try parse(a, bare, tools, null)).calls != null);
++}
++
++test "Ergo never promotes a call example from a closed or unfinished reasoning block" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const rt = @import("reply_text.zig");
++    const call = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{}}<ctrl4>";
++    for ([_]bool{ false, true }) |finished| {
++        for ([_][]const u8{ call, call ++ "<ctrl2>" }) |text| {
++            const inner = try rt.splitThinkingAt(a, text, finished, rt.ergo_markers, .spelled);
++            try std.testing.expectEqualStrings("", inner.answer);
++            try std.testing.expectEqualStrings(call, inner.reasoning);
++        }
++        const outside = try rt.splitThinkingAt(a, "thought<ctrl2>" ++ call, finished, rt.ergo_markers, .spelled);
++        try std.testing.expectEqualStrings(call, outside.answer);
++    }
++}
+--- a/zig/src/server/tool_prose_code_http_test.zig
++++ b/zig/src/server/tool_prose_code_http_test.zig
+@@ -87,7 +87,7 @@
+     }
+ };
+
+-fn send(engine: api.Engine, body: []const u8) !Got {
++fn send(engine: api.Engine, ergo: bool, body: []const u8) !Got {
+     var text: pre.TestText = .{};
+     var srv = try server.Server.init(std.testing.allocator, std.testing.io, engine, text.text(), .{
+         .served_name = "test-model",
+@@ -96,6 +96,7 @@
+         .use_drafts = false,
+     }, null);
+     defer srv.deinit();
++    if (ergo) srv.markers = @import("reply_text.zig").ergo_markers;
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -112,6 +113,8 @@
+     "\"properties\":{\"q\":{\"type\":\"string\"}}}}}]";
+
+ const Case = struct {
++    ergo: bool = false,
++    kept: bool = false,
+     reply: []const u8,
+     cut: ?usize = null,
+     content: []const u8,
+@@ -125,14 +128,14 @@
+     const body = try std.fmt.allocPrint(a, "{s}{s},\"max_tokens\":{d}", .{ head, if (single) ",\"parallel_tool_calls\":false" else "", c.cut orelse 2000 });
+     for ([_]bool{ false, true }) |batched| {
+         var backend: pre.CallEngine = .{ .tokens = tokens, .batched = batched };
+-        var whole = try send(backend.engine(), try std.mem.concat(a, u8, &.{ body, ",\"stream\":false}" }));
++        var whole = try send(backend.engine(), c.ergo, try std.mem.concat(a, u8, &.{ body, ",\"stream\":false}" }));
+         defer whole.deinit();
+-        var streamed = try send(backend.engine(), try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }));
++        var streamed = try send(backend.engine(), c.ergo, try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }));
+         defer streamed.deinit();
+         try std.testing.expectEqual(@as(?u16, 200), whole.status);
+         try std.testing.expect(streamed.opened and streamed.status == null);
+-        try std.testing.expect(!whole.has_kept);
+-        try std.testing.expect(!streamed.has_kept);
++        try std.testing.expectEqual(c.kept, whole.has_kept);
++        try std.testing.expectEqual(c.kept, streamed.has_kept);
+         try std.testing.expectEqualStrings(c.content, whole.content.items);
+         try std.testing.expectEqual(c.calls, whole.calls);
+         try std.testing.expectEqualStrings(c.arguments, whole.arguments.items);
+@@ -231,3 +234,53 @@
+         .finish = "length",
+     });
+ }
++
++test "tool visibility HTTP: Ergo returns JSON examples as prose and accepts only explicit complete tool calls" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const example = "{\"name\":\"lookup\",\"arguments\":{}}";
++    const call = "<ctrl3>{\"name\":\"lookup\",\"arguments\":{\"q\":\"ok\"}}<ctrl4>";
++    for ([_][]const u8{
++        "```json\n" ++ example ++ "\n```",
++        example,
++        "[" ++ example ++ "]",
++        "<tool_call>" ++ example ++ "</tool_call>",
++        "<ctrl3>" ++ example,
++        "`" ++ call ++ "`",
++        "```json\n" ++ call ++ "\n```",
++    }) |text| try expectAgrees(a, .{ .ergo = true, .reply = text, .content = text });
++    try expectAgrees(a, .{
++        .ergo = true,
++        .reply = "checking\n" ++ call,
++        .content = "checking",
++        .calls = 1,
++        .arguments = "{\"q\":\"ok\"}",
++        .finish = "tool_calls",
++    });
++    for ([_][]const u8{
++        "<ctrl3>{\"name\":\"unknown\",\"arguments\":{}}<ctrl4>",
++        "<ctrl3>{\"name\":\"lookup\"}<ctrl4>",
++        "<ctrl3>{\"name\":\"lookup\",\"arguments\":null}<ctrl4>",
++    }) |text| try expectAgrees(a, .{ .ergo = true, .reply = text, .content = text, .kept = true });
++}
++
++test "tool visibility HTTP: Ergo handles a length cut, trailing whitespace and parallel policy" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const args = "{\"q\":\"ok\"}";
++    const prefix = "<ctrl3>{\"name\":\"lookup\",\"arguments\":" ++ args ++ "}";
++    const call = prefix ++ "<ctrl4>";
++    const example = "JSON example\n\n";
++    try expectAgrees(a, .{ .ergo = true, .reply = example, .content = example });
++    try expectAgrees(a, .{ .ergo = true, .reply = call, .content = prefix, .cut = prefix.len, .finish = "length" });
++    for ([_]bool{ false, true }) |single| try expectAgreesSingle(a, single, .{
++        .ergo = true,
++        .reply = call ++ call,
++        .content = "",
++        .calls = if (single) 1 else 2,
++        .arguments = if (single) args else args ++ args,
++        .finish = "tool_calls",
++    });
++}

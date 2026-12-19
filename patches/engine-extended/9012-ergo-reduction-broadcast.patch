@@ -1,0 +1,100 @@
+--- a/zig/kernels/cuda/ergo/glue.cu
++++ b/zig/kernels/cuda/ergo/glue.cu
+@@ -55,8 +55,11 @@
+                  :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+ }
+
++// Keep the broadcast separate from warp partials. A fast warp can start
++// the next reduction before a slower warp reads the previous result.
++// Its first barrier protects the broadcast slot until every warp has read it.
+ template <int THREADS>
+-__device__ __forceinline__ float block_sum(float v, float* smem) {
++__device__ __forceinline__ float block_sum(float v, float (&smem)[THREADS / 32 + 1]) {
+     constexpr int WARPS = THREADS / 32;
+     const int lane = threadIdx.x & 31;
+     const int warp = threadIdx.x >> 5;
+@@ -68,14 +71,14 @@
+         float w = (lane < WARPS) ? smem[lane] : 0.0f;
+ #pragma unroll
+         for (int o = WARPS / 2; o > 0; o >>= 1) w += __shfl_xor_sync(0xffffffffu, w, o);
+-        if (lane == 0) smem[0] = w;
++        if (lane == 0) smem[WARPS] = w;
+     }
+     __syncthreads();
+-    return smem[0];
++    return smem[WARPS];
+ }
+
+ template <int THREADS>
+-__device__ __forceinline__ float block_max(float v, float* smem) {
++__device__ __forceinline__ float block_max(float v, float (&smem)[THREADS / 32 + 1]) {
+     constexpr int WARPS = THREADS / 32;
+     const int lane = threadIdx.x & 31;
+     const int warp = threadIdx.x >> 5;
+@@ -87,10 +90,10 @@
+         float w = (lane < WARPS) ? smem[lane] : 0.0f;
+ #pragma unroll
+         for (int o = WARPS / 2; o > 0; o >>= 1) w = fmaxf(w, __shfl_xor_sync(0xffffffffu, w, o));
+-        if (lane == 0) smem[0] = w;
++        if (lane == 0) smem[WARPS] = w;
+     }
+     __syncthreads();
+-    return smem[0];
++    return smem[WARPS];
+ }
+
+ // 1. Sharded F32 embedding lookup.
+@@ -126,7 +129,7 @@
+     float eps) {
+     const int r = blockIdx.x;
+     if (r >= rows) return;
+-    __shared__ float smem[8];
++    __shared__ float smem[9];
+     const size_t rank_stride = (size_t)rows * hidden;
+     float sq = 0.0f;
+     for (int c = threadIdx.x; c < hidden; c += 256) {
+@@ -156,7 +159,7 @@
+     float eps) {
+     const int r = blockIdx.x;
+     if (r >= rows) return;
+-    __shared__ float smem[8];
++    __shared__ float smem[9];
+     const int u = row_to_uniq[r];
+     const float* src = uniq_emb + (size_t)u * hidden;
+     float* dst_r = res_out + (size_t)r * hidden;
+@@ -788,7 +791,7 @@
+     const int r = blockIdx.x;
+     const int tid = threadIdx.x;
+     if (r >= rows) return;
+-    __shared__ float smem[16];
++    __shared__ float smem[17];
+
+     const bool is_hstripe = (ALLREDUCED && has_shared == 2);
+     const bool do_shared = (!FUSE_ROT && has_shared == 1);
+@@ -2310,7 +2313,7 @@
+     const int r = blockIdx.x;
+     const int tid = threadIdx.x;
+     if (r >= rows) return;
+-    __shared__ float smem[16];
++    __shared__ float smem[17];
+
+     const int n_vec = hidden >> 3;  // 1024 for H=8192 -> 2 iters at 512 threads!
+     float acc[16];
+@@ -2590,7 +2593,7 @@
+         }
+         return;
+     }
+-    __shared__ float smem[16];
++    __shared__ float smem[17];
+
+     float acc[16];
+ #pragma unroll
+@@ -2733,7 +2736,7 @@
+     const int r = blockIdx.x;
+     const int tid = threadIdx.x;
+     if (r >= rows) return;
+-    __shared__ float smem[16];
++    __shared__ float smem[17];
+
+     const int n_vec = hidden >> 3;
+     float acc[16];
