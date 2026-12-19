@@ -1,0 +1,77 @@
+--- /dev/null
++++ b/zig/build/ergo_grammar_source.zig
+@@ -0,0 +1,46 @@
++const std = @import("std");
++const t = std.testing;
++
++const pinned = "9013a613fc3fc7d1fd21a62df6d8345dadcda755f14a251aec53947db9318ec8".*;
++pub const path = "cpp/grammar_functor.cc";
++
++fn digest(src: []const u8) [64]u8 {
++    var h: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(src, &h, .{});
++    return std.fmt.bytesToHex(h, .lower);
++}
++
++// Use XGrammar's compact repeat after 32 elements. Keep the real bounds,
++// acceptance checks and deadlines intact. Only this Ergo build sees the change.
++fn tune(a: std.mem.Allocator, src: []const u8, expected: [64]u8) ![]u8 {
++    if (!std.mem.eql(u8, &digest(src), &expected)) return error.UnexpectedSource;
++    const old = "static const int64_t kUnzipThreshold = 128;";
++    if (std.mem.count(u8, src, old) != 1) return error.BadAnchor;
++    const pos = std.mem.indexOf(u8, src, old).?;
++    return std.mem.concat(a, u8, &.{
++        "#line 1 \"xgrammar/cpp/grammar_functor.cc\"\n",
++        src[0..pos],
++        "static const int64_t kUnzipThreshold = 32;",
++        src[pos + old.len ..],
++    });
++}
++
++pub fn generate(b: *std.Build, dir: []const u8) !std.Build.LazyPath {
++    const src = try std.Io.Dir.cwd().readFileAlloc(b.graph.io, b.pathJoin(&.{ dir, path }), b.allocator, .limited(1024 * 1024));
++    const output = try tune(b.allocator, src, pinned);
++    return b.addWriteFiles().add("grammar_functor.cc", output);
++}
++
++test "9044 change only the repetition threshold and map diagnostics" {
++    const src = "int a;\nstatic const int64_t kUnzipThreshold = 128;\nint b;\n";
++    const out = try tune(t.allocator, src, digest(src));
++    defer t.allocator.free(out);
++    try t.expectEqualStrings("#line 1 \"xgrammar/cpp/grammar_functor.cc\"\nint a;\nstatic const int64_t kUnzipThreshold = 32;\nint b;\n", out);
++}
++
++test "9044 reject wrong source, absent or ambiguous anchors" {
++    const src = "static const int64_t kUnzipThreshold = 128;";
++    try t.expectError(error.UnexpectedSource, tune(t.allocator, src, pinned));
++    try t.expectError(error.BadAnchor, tune(t.allocator, "other", digest("other")));
++    try t.expectError(error.BadAnchor, tune(t.allocator, src ++ src, digest(src ++ src)));
++}
+--- a/zig/build/grammar.zig
++++ b/zig/build/grammar.zig
+@@ -1,6 +1,7 @@
+ //! libtfgrammar, structured output's optional runtime library (tf_grammar.cc over xgrammar), built beside bin/.
+
+ const std = @import("std");
++const ergo_source = @import("ergo_grammar_source.zig");
+
+ /// The xgrammar release the shim is written and checked against (its masks against the Python package's).
+ pub const pinned = @import("../src/platform/grammar_library.zig").pinned;
+@@ -129,6 +130,9 @@
+     mod.addIncludePath(root.path(b, "3rdparty/dlpack/include"));
+     mod.addIncludePath(root.path(b, "cpp"));
+     mod.addCSourceFiles(.{ .root = root, .files = sources(b, dir), .flags = &flags });
++    const functor = ergo_source.generate(b, dir) catch |err|
++        std.debug.panic("Expected pinned XGrammar v0.2.8 cpp/grammar_functor.cc ({s})", .{@errorName(err)});
++    mod.addCSourceFile(.{ .file = functor, .flags = &flags });
+     mod.addCSourceFile(.{ .file = b.path("zig/src/grammar/tf_grammar.cc"), .flags = &flags });
+     mod.addCSourceFile(.{ .file = b.path("zig/src/grammar/tf_budget.cc"), .flags = &flags });
+     return b.addLibrary(.{ .name = "tfgrammar", .linkage = .dynamic, .root_module = mod });
+@@ -161,6 +165,7 @@
+     defer walk.deinit();
+     while (walk.next(io) catch null) |e| {
+         if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".cc") or std.mem.startsWith(u8, e.path, "tvm_ffi")) continue;
++        if (std.mem.eql(u8, e.path, "grammar_functor.cc")) continue;
+         out.append(b.allocator, b.pathJoin(&.{ "cpp", e.path })) catch @panic("OOM");
+     }
+     std.mem.sort([]const u8, out.items, {}, struct {

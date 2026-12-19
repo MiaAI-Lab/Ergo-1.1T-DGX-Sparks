@@ -1,0 +1,111 @@
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -210,6 +210,7 @@
+             .mtp_step_ms = m.mtp_step_ms,
+             .k = .{
+                 .fixed_draft_block = m.fixed_draft_block,
++                .window_costs_lone = m.window_costs_lone,
+                 .shared_step_ms = m.shared_step_ms,
+                 .depth_rate = if (m.depth_rate > 0) m.depth_rate else (Constants{}).depth_rate,
+                 .learn_rows = m.learn_row_costs,
+@@ -268,5 +269,32 @@
+         var explicit = try Config.init(a, .{ .exact_width = 32, .mtp = true, .speculate = true, .window_costs = &own, .window_costs_lone = lone, .shared_costs = &shared }, 32, 15);
+         defer explicit.deinit(a);
+         for (shared) |cost| try std.testing.expectEqual(@as(?f64, cost.ms), explicit.shared_costs.get(cost.width));
++    }
++}
++
++test "shared cost consumer: single and dual forwards respect the model's dedicated lone curve" {
++    const a = std.testing.allocator;
++    const fake = @import("fake.zig");
++    const Engine = @import("engine.zig").Engine;
++    const single = [_]Cost{ .{ .width = 1, .ms = 44 }, .{ .width = 2, .ms = 56 } };
++    const shared = [_]Cost{ .{ .width = 1, .ms = 10 }, .{ .width = 2, .ms = 1000 } };
++    const dual = [_]Cost{.{ .width = 2, .ms = 77 }};
++    for ([_]bool{ false, true }) |lone| {
++        var cfg = try Config.init(a, .{
++            .exact_width = 8,
++            .window_costs_lone = lone,
++            .window_costs = &single,
++            .shared_costs = &shared,
++            .shared_costs_by_streams = .{ &.{}, &.{}, &dual, &.{}, &.{} },
++        }, 8, 7);
++        defer cfg.deinit(a);
++        var target: fake.Fake = .{ .gpa = a };
++        defer target.deinit();
++        var clock: fake.FixedClock = .{};
++        var e = Engine.init(a, &cfg, target.backend(), clock.clock());
++        defer e.deinit();
++        try std.testing.expectEqual(@as(?f64, if (lone) 56 else 1000), e.rule.forwardCostsFor(1).get(2));
++        try std.testing.expectEqual(@as(?f64, 77), e.rule.forwardCostsFor(2).get(2));
++        try std.testing.expectEqual(@as(?f64, 1000), e.rule.forwardCostsFor(3).get(2));
+     }
+ }
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -109,6 +109,13 @@
+         return r.shared_costs;
+     }
+
++    /// Charge allocations and their measured overhead against the same forward.
++    /// Config merges ordinary window prices with shared measurements at setup.
++    pub fn forwardCostsFor(r: *const Rule, streams: usize) *const Table {
++        if (streams == 1 and r.k.window_costs_lone and !r.family_costs.empty()) return r.family_costs;
++        return r.sharedCostsFor(streams);
++    }
++
+     /// R44: Observe pure GPU verify_ms on sampled shared rounds to learn live affine routing residual
+     /// (beta_S + alpha_S * (rows - S)) via centered-Ridge exponentially-weighted RLS.
+     pub fn observeVerifySlope(r: *Rule, streams: usize, rows: u64, verify_ms: f64, sampled: bool, long_ctx: bool) void {
+@@ -614,7 +621,7 @@
+     }
+
+     pub fn observeOverheadCtx(r: *Rule, streams: u32, rows: u64, ms: f64, sampled: bool, head_ms: f64, long_ctx: bool) !void {
+-        const table = if (streams == 1 and !r.family_costs.empty()) r.family_costs else r.sharedCostsFor(streams);
++        const table = r.forwardCostsFor(streams);
+         const forward = table.get(@intCast(rows)) orelse return;
+         if (!long_ctx and r.k.learn_rows) try r.row_cost.observe(r.gpa, streams, rows, ms - forward - head_ms, sampled);
+         // rows the table underprices are no fixed cost: called fixed, they would make the next draft look cheaper
+--- a/zig/src/core/lanes/depth_constants.zig
++++ b/zig/src/core/lanes/depth_constants.zig
+@@ -1,6 +1,7 @@
+ //! Depth policy and shared draft prices supplied by a model.
+ pub const Constants = struct {
+     fixed_draft_block: bool = false, // draft work is fixed across positive depths
++    window_costs_lone: bool = false, // only a dedicated single-stream curve supersedes measured shared costs
+     shared_step_ms: ?f64 = null, // a shared round's head step, when it differs from the lone price
+
+     depth_rate: f64 = 0.15, // weight of the newest round in a depth's acceptance
+--- a/zig/src/core/lanes/lone_costs.zig
++++ b/zig/src/core/lanes/lone_costs.zig
+@@ -43,7 +43,7 @@
+     var out: Table = .{};
+     const overhead = e.rule.overheadMs(1, p.stream.sampling != null);
+     const samples = observed(p.stream);
+-    const startup = if (!e.cfg.family_costs.empty()) e.cfg.family_costs else e.cfg.shared_costs;
++    const startup = e.rule.forwardCostsFor(1).*;
+     for (1..p.count() + 2) |rows| {
+         if (estimate(startup, samples, rows, overhead)) |ms|
+             try out.put(e.arena.allocator(), @intCast(rows), ms);
+--- a/zig/src/core/lanes/shared_drafts.zig
++++ b/zig/src/core/lanes/shared_drafts.zig
+@@ -64,7 +64,7 @@
+         any_long = true;
+         break;
+     };
+-    const costs = if (live == 1 and !e.cfg.family_costs.empty()) &e.cfg.family_costs else e.cfg.sharedCostsFor(live);
++    const costs = e.rule.forwardCostsFor(live);
+     const counts = if (paired) |p|
+         try alloc.allocateDrafts(a, fixed, probs, costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(live, sampled) })
+     else
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -321,7 +321,7 @@
+         try lone_costs.seed(e.gpa, lone_costs.slot(&e.lone_kept, s).*, s);
+     }
+     const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
+-    const base_costs = if (plans.len == 1 and !e.cfg.family_costs.empty()) &e.cfg.family_costs else e.cfg.sharedCostsFor(plans.len);
++    const base_costs = e.rule.forwardCostsFor(plans.len);
+     const costs = if (explicit) &untimed else if (live) &own else base_costs;
+     var any_long = false;
+     for (plans) |p| if (p.stream.cache_len > 4096) {

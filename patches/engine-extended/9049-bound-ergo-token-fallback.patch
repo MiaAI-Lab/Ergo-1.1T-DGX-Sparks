@@ -1,0 +1,28 @@
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -37,6 +37,7 @@
+     source: []const u8 = "",
+     native_deepseek: bool = false,
+     native_inkling2: bool = false,
++    ergo_plain_spans: bool = false,
+     schema_prompt: bool = true, // TF_DSV41_SCHEMA_PROMPT: response_format's schema as the encoder's ``## Response Format``
+     overridden: bool = false, // the chat template is --chat-template's file
+     unread_template: bool = false, // a native DeepSeek checkpoint's own Jinja, which its encoder replaces
+@@ -228,6 +229,8 @@
+                 }
+                 const end = t.tok.specialTokenId("<ctrl100>") orelse return error.MissingErgoEnd;
+                 try tokenizer.eos.appendId(a, &out, end, bound);
++                // Only this validated checkpoint family needs the plain-span fallback.
++                t.ergo_plain_spans = hasOnlyNonSpecialNormalizedAdded(&t.tok);
+             }
+         };
+         if (config == .object) if (config.object.get("eos_token")) |e| {
+@@ -342,7 +345,7 @@
+         const t = self(ctx);
+         return t.tok.encodeMasked(a, s, spans) catch |err| {
+             if (err == error.OutOfMemory) return error.OutOfMemory;
+-            if ((err == error.UnsafeNormalizedAddedTokenMask or err == error.UnsafeAddedTokenMask) and hasOnlyNonSpecialNormalizedAdded(&t.tok)) {
++            if (t.ergo_plain_spans and (err == error.UnsafeNormalizedAddedTokenMask or err == error.UnsafeAddedTokenMask)) {
+                 if (encodeMaskedPlainSpans(&t.tok, a, s, spans)) |ids| return ids else |fe| {
+                     if (fe == error.OutOfMemory) return error.OutOfMemory;
+                 }

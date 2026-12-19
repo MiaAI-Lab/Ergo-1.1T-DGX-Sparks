@@ -1,0 +1,32 @@
+--- a/zig/tests/cuda/contract_q35_launch_args_host.zig
++++ b/zig/tests/cuda/contract_q35_launch_args_host.zig
+@@ -60,7 +60,9 @@
+ }
+
+ /// Every __global__ kernel in a CUDA source, with its parameter kinds.
+-fn kernelsIn(a: std.mem.Allocator, text: []const u8, out: *std.ArrayList(Found)) !void {
++fn kernelsIn(a: std.mem.Allocator, source: []const u8, out: *std.ArrayList(Found)) !void {
++    // Kernel annotations can contain commas, arrows and unmatched brackets.
++    const text = try kernel.normalize(a, source);
+     const bounds = "__launch_bounds__";
+     var at: usize = 0;
+     while (std.mem.indexOfPos(u8, text, at, "__global__")) |pos| {
+@@ -269,6 +271,18 @@
+             try out.append(a, try a.dupeSentinel(u8, data, 0));
+         }
+     }
++}
++
++test "CUDA argument scanner ignores bracket operators in comments, not real parameters" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    var found: std.ArrayList(Found) = .empty;
++    try kernelsIn(arena.allocator(),
++        \\extern "C" __global__ void sample(float* x, // nch > 1, [nch, rows]
++        \\    int n, /* null -> greedy, ) */ bool on) {}
++    , &found);
++    try std.testing.expectEqual(@as(usize, 1), found.items.len);
++    try std.testing.expectEqualSlices(?sig.Kind, &.{ .ptr, .i32, .boolean }, found.items[0].params);
+ }
+
+ test "the q35 attention kernels' parameter lists match their .cu signatures" {
