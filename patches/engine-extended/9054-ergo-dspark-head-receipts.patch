@@ -1,0 +1,162 @@
+--- a/zig/src/core/engine_status.zig
++++ b/zig/src/core/engine_status.zig
+@@ -79,6 +79,7 @@
+             age_ms: ?u64 = null,
+         };
+         pub const Link = struct { posts: u64, done: u64 };
++        head_work: ?struct { verified: u64, accepted: u64, batches: u64 } = null,
+         ranks: [4]Rank = @splat(.{}),
+         links: [2][4]?Link = @splat(@splat(null)),
+         spill_disabled: bool = false,
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -121,12 +121,29 @@
+             return if (seq == c.sequence.load(.seq_cst)) snapshot else null;
+         }
+     };
++    /// Target-verified head rows only. Excludes prompt copies, grafts and grammar drafts.
++    pub const HeadWork = struct {
++        verified: std.atomic.Value(u64) = .init(0),
++        accepted: std.atomic.Value(u64) = .init(0),
++        batches: std.atomic.Value(u64) = .init(0),
++
++        pub fn add(h: *HeadWork, checked: usize, kept: usize) void {
++            _ = h.verified.fetchAdd(@intCast(checked), .monotonic);
++            _ = h.accepted.fetchAdd(@intCast(kept), .release);
++        }
++
++        pub fn read(h: *const HeadWork) struct { verified: u64, accepted: u64, batches: u64 } {
++            const kept = h.accepted.load(.acquire);
++            return .{ .accepted = kept, .verified = h.verified.load(.monotonic), .batches = h.batches.load(.monotonic) };
++        }
++    };
+     pub const IdleFlush = struct {
+         ctx: *anyopaque,
+         census: ?*const IdleCensus = null,
+         run: *const fn (*anyopaque, u32, *u32, *u64) void,
+     };
+     idle_flush: ?IdleFlush = null,
++    head_work: ?*HeadWork = null,
+     proposal_head: ?*const @import("proposal_head.zig").Service = null,
+     round_observer: ?RoundObserver = null,
+     first_before_draft: bool = false,
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -309,6 +309,7 @@
+                     const chain = if (p.branch_from > 0) ds[0..p.branch_from] else ds[0..own_end];
+                     var chain_kept: usize = 0;
+                     for (path[1..]) |r| chain_kept += @intFromBool((p.branch_from == 0 or r < p.branch_from) and r < own_end);
++                    if (e.backend.head_work) |sink| sink.add(@min(chain.len, own_end) -| 1, chain_kept);
+                     try e.rule.observeDepth(win.who(s), std.mem.max(u32, chain), @intCast(chain_kept));
+                 }
+                 var kept_branch: u64 = 0; // the context's graft rows kept, then Recall's
+--- a/zig/src/core/lanes/engine_test.zig
++++ b/zig/src/core/lanes/engine_test.zig
+@@ -590,3 +590,36 @@
+ test {
+     _ = @import("engine_sweep_test.zig");
+ }
++
++test "optional head receipts count verified head rows and exclude pure context copies" {
++    for ([_]bool{ true, false }) |mtp| {
++        var cfg = try modelWith(mtp);
++        defer cfg.deinit(gpa);
++        var target: fake.Fake = .{ .gpa = gpa };
++        defer target.deinit();
++        var clock: fake.FixedClock = .{};
++        var sink = @import("backend.zig").Backend.HeadWork{};
++        var backend = target.backend();
++        backend.head_work = &sink;
++        var engine = Engine.init(gpa, &cfg, backend, clock.clock());
++        defer engine.deinit();
++        var proposer = try SuffixLookup.init(gpa, .{ .min_match = 4 });
++        defer proposer.deinit();
++        const repeated = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7, 8 };
++        var s = try sm.Stream.init(gpa, .{ .id = "h", .prompt = if (mtp) &p1 else &repeated, .max_new = 128, .eos = &.{}, .drafts = true, .proposer = if (mtp) null else proposer.proposer() });
++        defer s.deinit(gpa);
++        try engine.addStream(&s);
++        while (engine.activeCount() > 0) try engine.step();
++        const result = sink.read();
++        try std.testing.expect(result.accepted <= result.verified);
++        if (mtp) {
++            try std.testing.expect(result.verified != 0 and result.accepted != 0);
++            try std.testing.expectEqual(engine.drafted, result.verified);
++            try std.testing.expectEqual(engine.accepted, result.accepted);
++        } else {
++            try std.testing.expect(engine.drafted > 0);
++            try std.testing.expectEqual(0, result.verified);
++            try std.testing.expectEqual(0, result.accepted);
++        }
++    }
++}
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -128,6 +128,7 @@
+     free: u32,
+     failed: std.atomic.Value(bool) = .init(false),
+     prefixes: prefix.Cache = .{},
++    head_work: be.Backend.HeadWork = .{},
+     prefix_census: be.Backend.IdleCensus = .{},
+     prefix_invalidations: u64 = 0,
+     structured: bool = false,
+@@ -348,6 +349,7 @@
+         const structured = if (hint) &structured_hint else &structured_table;
+         return .{
+             .ptr = l,
++            .head_work = if (l.e.dr != null) &l.head_work else null,
+             .idle_flush = if (l.prefixes.enabled) .{ .ctx = l, .run = flushPrefix, .census = &l.prefix_census } else null,
+             .first_before_draft = true,
+             .lazy_tree = true,
+@@ -2198,6 +2200,7 @@
+             l.poison(err);
+             return err;
+         };
++        _ = l.head_work.batches.fetchAdd(1, .monotonic);
+         for (batch) |b| b.lane.progress.drafted(b.pos0, K);
+         if (l.r24_log) {
+             const kb: usize = dspark.kBucketOf(K);
+@@ -2464,6 +2467,10 @@
+     const ss = own.session orelse return false;
+     if (ss.cfg.world != 4 or ss.cfg.rank != 0 or own.l.failed.load(.acquire)) return false;
+     const reports = own.e.rankReports() orelse return false;
++    if (own.e.dr != null) {
++        const h = own.l.head_work.read();
++        out.head_work = .{ .verified = h.verified, .accepted = h.accepted, .batches = h.batches };
++    }
+     const progress = @import("tp_progress.zig");
+     for (&out.ranks, reports) |*r, x| r.* = .{
+         .kv_heads = x.heads,
+--- a/zig/src/server/ergo_rank_metrics.zig
++++ b/zig/src/server/ergo_rank_metrics.zig
+@@ -31,6 +31,11 @@
+
+ pub fn write(w: *Writer, tp: Tp) !void {
+     for (tp.ranks) |r| if (r.kv_heads == 0 or r.kv_bytes == 0) return;
++    if (tp.head_work) |h| {
++        try scalar(w, "ergo_head_verified_total", h.verified);
++        try scalar(w, "ergo_head_accepted_total", h.accepted);
++        try scalar(w, "ergo_dspark_batches_total", h.batches);
++    }
+     for (tp.ranks, 0..) |r, i| {
+         try sample(w, "kv_shard_rank_kv_bytes", i, r.kv_bytes);
+         try sample(w, "kv_shard_rank_heads", i, r.kv_heads);
+--- a/zig/src/server/pair_health_test.zig
++++ b/zig/src/server/pair_health_test.zig
+@@ -400,6 +400,7 @@
+     };
+     var fixture: Sample = .{};
+     for (&fixture.data.ranks, 0..) |*r, i| r.* = .{ .kv_bytes = 4000 + i, .kv_heads = 2 };
++    fixture.data.head_work = .{ .verified = 65, .accepted = 17, .batches = 7 };
+     fixture.data.ranks[3].mem_available = 9876;
+     fixture.data.ranks[3].age_ms = 18;
+     fixture.data.ranks[1].age_ms = 9000;
+@@ -426,7 +427,8 @@
+         "tp_peer_posts_total{rank=\"1\"} 16", "tp_peer_completions_total{rank=\"1\"} 15", "tp_peer_pending{rank=\"1\"} 1",
+         "pair_failed 0",                      "pair_broken 0",                            "pair_busy_ms 600",
+         "pair_stall_ms 500",                  "pair_stalled 1",                           "tp_stall_limit_ms 500",
+-        "spill_enabled 0",
++        "spill_enabled 0",                    "ergo_head_verified_total 65",              "ergo_head_accepted_total 17",
++        "ergo_dspark_batches_total 7",
+     }) |line| try t.expectEqual(1, std.mem.count(u8, wire, try std.fmt.allocPrint(a, "tensorfold:{s}\n", .{line})));
+     try t.expectEqual(4, std.mem.count(u8, wire, "tensorfold:kv_shard_rank_kv_bytes{"));
+     for ([_][]const u8{ "spill_stored_bytes", "spill_writes", "tp_mem_available_bytes{rank=\"1\"}", "kv_shard_rank_snapshot_saves_total", "kv_shard_rank_copies", "kv_shard_rank_prompt_fetches", "kv_shard_part_free{part=\"1\"}" }) |line|

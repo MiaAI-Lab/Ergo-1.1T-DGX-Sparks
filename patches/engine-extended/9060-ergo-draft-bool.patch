@@ -1,0 +1,114 @@
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -110,6 +110,16 @@
+     return (try plan(srv, cx, true, raw, null, true)).input;
+ }
+
++/// An omitted draft flag uses the engine default. An explicit JSON null,
++/// number or string must not silently enable speculation on Ergo.
++pub fn checkDraft(srv: *Server, cx: *Cx, body: Value) errors.Refused!void {
++    const draft = body.get("draft") orelse return;
++    if (draft != .bool and @import("reply_text.zig").isErgo(srv.markers)) {
++        cx.param = "draft";
++        return cx.refuse("draft must be a boolean");
++    }
++}
++
+ /// Everything checked before a reply starts (a refusal here is a 400 with no stream opened).
+ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u8, client_thinking: bool) errors.Refused!Plan {
+     // first, so a refusal below still pairs its 400 reply with the request line that named the id
+@@ -117,6 +127,7 @@
+         if (srv.config.request_log_replies) request_log.appendRequest(cx.a, path, cx.request_id, raw, request_log.file_limit);
+     };
+     const body = try fields.parseNumbers(cx, raw);
++    try checkDraft(srv, cx, body);
+     try fields.validateModalities(cx, body);
+     const asked = if (is_chat) json.truthyField(body, "logprobs") else body.field("logprobs") != null;
+     const exact_bytes = asked and try @import("logprobs.zig").offered(srv, cx.a);
+--- a/zig/src/server/responses.zig
++++ b/zig/src/server/responses.zig
+@@ -96,7 +96,11 @@
+         return refuse(conn, a, "previous_response_id names a background response still in progress: poll it until it ends", 400, "previous_response_id");
+     const history: store_mod.History = .{ .store = &srv.store, .io = srv.io, .owner = conn.key_digest };
+     const t = translate_mod.translate(&cx, body, history) catch return refuse(conn, a, cx.message, 400, null);
+-    if (t.background) return background.create(srv, conn, a, body, t, held);
++    if (t.background) {
++        // Background requests acknowledge the job before the normal OpenAI plan runs.
++        openai.checkDraft(srv, &cx, body) catch return refuse(conn, a, cx.message, 400, "draft");
++        return background.create(srv, conn, a, body, t, held);
++    }
+     switch (turn(srv, a, conn, &cx, body, t, @import("responses_sink.zig").sse(conn), .{})) {
+         .streamed => {},
+         .refused => |r| routes.sendValue(conn, a, r.status, r.payload),
+--- a/zig/src/server/responses_owner_test.zig
++++ b/zig/src/server/responses_owner_test.zig
+@@ -22,6 +22,7 @@
+     asked_by_other: bool = false,
+     foreign_body: ?[]u8 = null,
+     submitted: usize = 0,
++    observed_draft: ?bool = null,
+
+     fn init(f: *Fixture, keys: []const []const u8) !void {
+         var why: []const u8 = "";
+@@ -56,9 +57,10 @@
+     fn info(_: *anyopaque) api.Info {
+         return .{ .context_window = 4096 };
+     }
+-    fn submit(ptr: *anyopaque, rid: api.Id, _: *const api.Request, sink: api.Sink) api.SubmitError!void {
++    fn submit(ptr: *anyopaque, rid: api.Id, req: *const api.Request, sink: api.Sink) api.SubmitError!void {
+         const f: *Fixture = @ptrCast(@alignCast(ptr));
+         f.submitted += 1;
++        f.observed_draft = req.drafts;
+         sink.event(sink.ctx, rid, &.{ .prefilled = 0 });
+         sink.event(sink.ctx, rid, &.{ .tokens = &.{ 'o', 'k' } });
+         if (f.probe) {
+@@ -224,3 +226,49 @@
+     try t.expect((try s.get(t.io, a, "resp_whole", null)) == null);
+     try t.expect(!(try s.get(t.io, a, "resp_whole", one)).?.has("owner"));
+ }
++
++test "Responses owner: Ergo draft booleans are enforced before any stream or background job" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Fixture = undefined;
++    try f.init(&.{});
++    defer f.deinit();
++    f.srv.config.use_drafts = true;
++    const routes = [_]struct { path: []const u8, fields: []const u8 }{
++        .{ .path = "/v1/chat/completions", .fields = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]" },
++        .{ .path = "/v1/completions", .fields = "\"prompt\":\"hi\"" },
++        .{ .path = "/v1/responses", .fields = "\"input\":\"hi\",\"store\":false" },
++    };
++    const other = f.srv.markers;
++    f.srv.markers = @import("reply_text.zig").ergo_markers;
++    for (routes) |r| {
++        for ([_]bool{ false, true }) |stream| {
++            const suffix = if (stream) ",\"stream\":true" else "";
++            for ([_][]const u8{ "\"false\"", "0", "1", "null", "[]", "{}", "0.0" }) |invalid| {
++                const body = try std.fmt.allocPrint(a, "{{{s},\"draft\":{s}{s}}}", .{ r.fields, invalid, suffix });
++                const before = f.submitted;
++                const got = try f.http(a, "POST", r.path, null, body);
++                try t.expectEqual(@as(u16, 400), got.status);
++                try t.expect(std.mem.indexOf(u8, got.body, "draft must be a boolean") != null);
++                try t.expectEqual(before, f.submitted);
++            }
++            for ([_][]const u8{ "", ",\"draft\":true", ",\"draft\":false" }, [_]bool{ true, true, false }) |field, expected| {
++                const body = try std.fmt.allocPrint(a, "{{{s}{s}{s}}}", .{ r.fields, field, suffix });
++                const before = f.submitted;
++                const got = try f.http(a, "POST", r.path, null, body);
++                try t.expectEqual(@as(u16, 200), got.status);
++                try t.expectEqual(before + 1, f.submitted);
++                try t.expectEqual(expected, f.observed_draft.?);
++            }
++        }
++    }
++    const bg = try f.http(a, "POST", "/v1/responses", null, "{\"input\":\"hi\",\"background\":true,\"draft\":null}");
++    try t.expectEqual(@as(u16, 400), bg.status);
++    try t.expect(std.mem.indexOf(u8, bg.body, "draft must be a boolean") != null);
++    f.srv.config.use_drafts = false;
++    try t.expectEqual(@as(u16, 200), (try f.http(a, "POST", "/v1/completions", null, "{\"prompt\":\"hi\",\"draft\":true}")).status);
++    try t.expectEqual(false, f.observed_draft.?);
++    f.srv.markers = other;
++    try t.expectEqual(@as(u16, 200), (try f.http(a, "POST", "/v1/completions", null, "{\"prompt\":\"hi\",\"draft\":\"false\"}")).status);
++}

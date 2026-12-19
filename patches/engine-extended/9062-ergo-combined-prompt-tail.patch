@@ -1,0 +1,156 @@
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -303,7 +303,9 @@
+         .penalties = try srv.resolvePenalties(cx, f, instruct),
+         .eos = if (stops_opt.ignore_eos) &.{} else input.eos orelse srv.eos,
+         .drafts = drafts,
+-        .ergo_plain_reference = drafts and !thinking and reply_text.isErgo(srv.markers),
++        // Keep cold prefill identical when toggling draft. Verification
++        // independently requires stream.drafts before using proposals.
++        .ergo_plain_reference = !thinking and reply_text.isErgo(srv.markers),
+         .background = background,
+         .history_len = @intCast(rendered.history_len),
+         .rewind_len = @intCast(rendered.rewind_len),
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -1000,25 +1000,29 @@
+         const at = lane.filled;
+         const cap: usize = if (max_rows > 0) @min(fwd.MAX_ROWS, @as(usize, max_rows)) else fwd.MAX_ROWS;
+         const greedy = s.sampling == null or s.sampling.?.temperature <= 0;
+-        // A full hot replay always computes the final row on the decode path.
+-        // Use the same path on its first fill, even for a chunked prompt. The
+-        // single-row profile is admitted only without a DSpark instance.
+-        const align_final = l.single_replay and l.prefixes.enabled and ids.len > 32 and
+-            greedy and s.grammar == null and prefix.eligible(s);
++        // Keep the final prefill shape independent of a full cache hit.
++        // DSpark needs the prefill path for its own KV, even with draft=false.
++        const tail = @import("prompt_tail.zig");
++        const eligible = tail.reusablePrompt(l.prefixes.enabled, ids.len, greedy, s.grammar != null, prefix.eligible(s));
+         const remaining = ids.len - at;
+-        const n = @min(cap, if (align_final and remaining > 1) remaining - 1 else remaining);
++        const replay = l.single_replay and l.prefixes.enabled and s.cached > 0 and
++            at == s.cached and remaining == 1;
++        const step = tail.plan(.{
++            .remaining = remaining,
++            .cap = cap,
++            .align_decode = l.single_replay and eligible,
++            .align_prompt = tail.combined(l.e.dr != null, s.ergo_plain_reference, eligible),
++            .replay = replay,
++        });
++        const n = step.n;
+         var toks: [fwd.MAX_ROWS]i64 = undefined;
+         for (0..n) |j| toks[j] = ids[at + j];
+-        const last = at + n == ids.len;
++        const last = step.last;
+         const head_mode: fwd.HeadMode = if (!last) .none else if (greedy) .argmax else .logits_bf16;
+         const rule: ?cuda.sample.Rule = if (last and !greedy) cuda.sample.rule(s.sampling.?) else null;
+         const meta: i32 = @intCast(ids.len - 1);
+         const masked = last and s.grammar != null;
+-        // Only count a replay when exactly one row remained at admission.
+-        const replay = l.single_replay and l.prefixes.enabled and s.cached > 0 and
+-            at == s.cached and n == 1 and last;
+-        const single = replay or (align_final and n == 1 and last);
+-        const launch = if (single)
++        const launch = if (step.decode)
+             l.e.promptSingle(lane.slot, at, toks[0], masked, rule)
+         else if (masked)
+             l.e.promptMasked(lane.slot, at, toks[0..n])
+--- /dev/null
++++ b/zig/src/families/ergo/prompt_tail.zig
+@@ -0,0 +1,26 @@
++//! In combined mode both a fresh fill and full reuse finish via promptChunk(1).
++//! The decode-only replay path cannot populate the drafter's own context.
++pub fn combined(has_drafter: bool, plain: bool, reusable: bool) bool {
++    return has_drafter and plain and reusable;
++}
++
++pub fn reusablePrompt(shared: bool, length: usize, greedy: bool, masked: bool, eligible: bool) bool {
++    return shared and length > 32 and greedy and !masked and eligible;
++}
++
++pub const Input = struct {
++    cap: usize,
++    remaining: usize,
++    align_decode: bool,
++    align_prompt: bool,
++    replay: bool,
++};
++
++pub const Step = struct { n: usize, last: bool, decode: bool };
++
++pub fn plan(in: Input) Step {
++    const reserve = (in.align_decode or in.align_prompt) and in.remaining > 1;
++    const n = @min(in.cap, if (reserve) in.remaining - 1 else in.remaining);
++    const last = n == in.remaining;
++    return .{ .n = n, .last = last, .decode = !in.align_prompt and (in.replay or in.align_decode) and n == 1 and last };
++}
+--- /dev/null
++++ b/zig/src/families/ergo/prompt_tail_test.zig
+@@ -0,0 +1,67 @@
++const std = @import("std");
++const t = std.testing;
++const tail = @import("prompt_tail.zig");
++
++fn verify(total: usize, start: usize, cap: usize) !void {
++    var at = start;
++    var calls: usize = 0;
++    while (at < total) {
++        const step = tail.plan(.{
++            .align_decode = false,
++            .align_prompt = true,
++            .replay = false,
++            .cap = cap,
++            .remaining = total - at,
++        });
++        try t.expect(step.n > 0 and step.n <= cap and step.n <= total - at);
++        try t.expect(!step.decode);
++        if (step.last) {
++            try t.expectEqual(total - 1, at);
++            try t.expectEqual(1, step.n);
++        } else try t.expect(at + step.n < total);
++        at += step.n;
++        calls += 1;
++    }
++    try t.expectEqual(total, at);
++    try t.expectEqual((total - start - 1 + cap - 1) / cap + 1, calls);
++}
++
++test "both cold and restored end on exactly the same physical prompt position" {
++    for ([_]usize{ 33, 187, 458, 511, 512, 513, 4095, 4096, 4097, 4098, 4224, 70058, 70155, 70227, 262143 }) |n| {
++        for ([_]usize{ 1, 2, 31, 127, 128, 249, 511, 2048, 4096 }) |limit| {
++            try verify(n, 0, limit);
++            try verify(n, n - 1, limit);
++            try verify(n, n - 2, limit);
++            try verify(n, n - 14, limit);
++        }
++    }
++}
++
++test "combined tail is only for eligible non-thinking plain greedy prompts, irrespective of draft opt-out" {
++    for (0..128) |flags| {
++        const reusable = tail.reusablePrompt(flags & 2 != 0, if (flags & 4 != 0) 33 else 32, flags & 8 != 0, flags & 16 != 0, flags & 64 != 0);
++        const fit = tail.combined(flags & 1 != 0, flags & 32 != 0, reusable);
++        try t.expectEqual(flags == (127 ^ 16), fit);
++    }
++}
++
++test "legacy modes preserve their original row counts and promptSingle choice" {
++    for ([_]usize{ 1, 2, 3, 32, 33, 128, 4096, 4097, 65536 }) |n| {
++        for ([_]usize{ 1, 2, 31, 4096 }) |limit| {
++            for ([_]bool{ false, true }) |single| {
++                const keep = single and n > 1;
++                const step = tail.plan(.{ .cap = limit, .remaining = n, .align_decode = single, .align_prompt = false, .replay = false });
++                try t.expectEqual(@min(limit, if (keep) n - 1 else n), step.n);
++                try t.expectEqual(step.n == n, step.last);
++                try t.expectEqual(single and n == 1, step.decode);
++            }
++        }
++    }
++    const hit = tail.plan(.{ .cap = 16, .remaining = 1, .align_decode = false, .align_prompt = false, .replay = true });
++    try t.expect(hit.decode);
++}
++
++test "a prompt reserved for the drafter never takes the decode-only API" {
++    const step = tail.plan(.{ .cap = 4096, .remaining = 1, .align_decode = true, .align_prompt = true, .replay = true });
++    try t.expect(step.last and !step.decode and step.n == 1);
++}

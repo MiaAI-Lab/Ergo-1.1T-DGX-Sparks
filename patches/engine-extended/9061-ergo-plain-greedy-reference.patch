@@ -1,0 +1,198 @@
+--- a/zig/src/core/engine_request.zig
++++ b/zig/src/core/engine_request.zig
+@@ -29,6 +29,8 @@
+     stop: ?Stop = null,
+     /// false: one token a round and no drafts, the serial reference drafted replies must equal.
+     drafts: bool = true,
++    // R8: keep the initial chat mode independent of a later thought close.
++    ergo_plain_reference: bool = false,
+     /// Background work yields to foreground arrivals.
+     background: bool = false,
+     /// The prompt length its kept states count as (0: its own); a pass prefilling a reply carries that request's.
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -103,6 +103,7 @@
+         .sampling = r.sampling,
+         .penalties = r.penalties,
+         .drafts = r.drafts,
++        .ergo_plain_reference = r.ergo_plain_reference,
+         .proposer = job.custom orelse job.proposer.proposer(),
+         .recall = recall,
+         .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -126,6 +126,7 @@
+     sampling: ?Sampling = null,
+     penalties: Penalties = .{}, // where the backend applies them (Backend.VTable.penalties)
+     drafts: bool = true,
++    ergo_plain_reference: bool = false,
+     proposer: ?Proposer = null,
+     recall: ?*Reader = null, // copies and grafts from the record of earlier requests (lanes/recall.zig)
+     stop_check: ?StopCheck = null,
+@@ -167,6 +168,7 @@
+     sampling: ?Sampling,
+     penalties: Penalties = .{},
+     drafts: bool,
++    ergo_plain_reference: bool = false,
+     proposer: ?Proposer,
+     recall: ?*Reader,
+     stop_check: ?StopCheck,
+@@ -272,6 +274,7 @@
+             .sampling = spec.sampling,
+             .penalties = spec.penalties,
+             .drafts = spec.drafts,
++            .ergo_plain_reference = spec.ergo_plain_reference,
+             .proposer = if (spec.drafts) spec.proposer else null,
+             .recall = if (spec.drafts) spec.recall else null,
+             .stop_check = spec.stop_check,
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -303,6 +303,7 @@
+         .penalties = try srv.resolvePenalties(cx, f, instruct),
+         .eos = if (stops_opt.ignore_eos) &.{} else input.eos orelse srv.eos,
+         .drafts = drafts,
++        .ergo_plain_reference = drafts and !thinking and reply_text.isErgo(srv.markers),
+         .background = background,
+         .history_len = @intCast(rendered.history_len),
+         .rewind_len = @intCast(rendered.rewind_len),
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -187,6 +187,7 @@
+     ak_c1_k6: f32 = 4.5,
+     ak_snap_min: u32 = 4,
+     async_draft: bool = true,
++    reported_plain_reference: bool = false,
+     dspark_coupled: bool = false,
+     dspark_coupled_scale: f32 = 1.0,
+     dspark_coupled_margin: f32 = 0.0,
+@@ -1392,7 +1393,14 @@
+         const ver_t0: i96 = if (l.r44_log) std.Io.Clock.awake.now(l.io).toNanoseconds() else 0;
+         const fb_before: u64 = l.e.nuc_fast_fb_rounds;
+         if (all_greedy) {
+-            l.e.forwardGreedy(rows[0..n]) catch |err| {
++            const ref = @import("greedy_reference.zig");
++            const reference = windows.len == 1 and ref.eligible(l.e.dr != null, l.lanes.count(), windows.len, windows[0].stream.drafts, windows[0].stream.grammar != null, windows[0].stream.ergo_plain_reference);
++            const split = reference and ref.linear(rows[0..n], max_window);
++            if (split and !l.reported_plain_reference) {
++                l.reported_plain_reference = true;
++                std.log.info("ergo greedy reference: single-stream non-thinking target, one row per pass", .{});
++            }
++            ref.run(l.e, rows[0..n], split, max_window) catch |err| {
+                 l.poison(err);
+                 return err;
+             };
+--- /dev/null
++++ b/zig/src/families/ergo/greedy_reference.zig
+@@ -0,0 +1,25 @@
++//! R8 reference for greedy, non-thinking C1 verification.
++//! Keep proposals, order, positions and acceptance unchanged. Dispatch a separate
++//! target pass per row so the greedy verifier uses the ordinary decode shape.
++pub fn run(engine: anytype, rows: anytype, enabled: bool, comptime limit: usize) !void {
++    if (!enabled or !linear(rows, limit)) return engine.forwardGreedy(rows);
++    var picks: [limit]i32 = undefined;
++    for (0..rows.len) |i| {
++        try engine.forwardGreedy(rows[i..][0..1]);
++        picks[i] = engine.ids[0];
++    }
++    @memcpy(engine.ids[0..rows.len], picks[0..rows.len]);
++}
++
++pub fn linear(rows: anytype, comptime limit: usize) bool {
++    if (rows.len < 2 or rows.len > limit) return false;
++    for (rows, 0..) |row, i| {
++        if (row.slot != rows[0].slot or row.tree_mask != 0 or row.rope_pos != row.pos) return false;
++        if (@as(u64, row.pos) != @as(u64, rows[0].pos) + i) return false;
++    }
++    return true;
++}
++
++pub fn eligible(has_drafter: bool, active: usize, windows: usize, draft: bool, grammar: bool, plain: bool) bool {
++    return has_drafter and active == 1 and windows == 1 and draft and !grammar and plain;
++}
+--- /dev/null
++++ b/zig/src/families/ergo/greedy_reference_test.zig
+@@ -0,0 +1,84 @@
++const std = @import("std");
++const t = std.testing;
++const ref = @import("greedy_reference.zig");
++const Row = struct { pos: u32, slot: u32 = 2, rope_pos: u32, tree_mask: u32 = 0, token: i64 };
++const Mock = struct {
++    ids: [36]i32 = @splat(-1),
++    calls: usize = 0,
++    widths: [36]usize = @splat(0),
++    fail_at: usize = 0,
++    pub fn forwardGreedy(self: *Mock, seq: []const Row) !void {
++        self.widths[self.calls] = seq.len;
++        self.calls += 1;
++        if (self.calls == self.fail_at) return error.Stopped;
++        @memset(&self.ids, -8);
++        for (seq, 0..) |r, i| self.ids[i] = @intCast(r.pos + r.token + 1000 * @as(i64, @intCast(seq.len)));
++    }
++};
++fn rows() [10]Row {
++    var x: [10]Row = undefined;
++    for (&x, 0..) |*r, i| {
++        const pos: u32 = @intCast(4094 + i);
++        r.* = .{ .pos = pos, .rope_pos = pos, .token = @intCast(21 + i) };
++    }
++    return x;
++}
++test "linear C1 every target row is evaluated once at its true position, including a bucket transition" {
++    const seq = rows();
++    for (2..10) |width| {
++        var engine: Mock = .{};
++        try ref.run(&engine, seq[0..width], true, 9);
++        try t.expectEqual(width, engine.calls);
++        for (0..width) |i| {
++            try t.expectEqual(1, engine.widths[i]);
++            try t.expectEqual(@as(i32, @intCast(5115 + i * 2)), engine.ids[i]);
++        }
++    }
++}
++test "other modes preserve one original operation" {
++    const seq = rows();
++    for (0..7) |mode| {
++        var engine: Mock = .{};
++        var r = seq;
++        switch (mode) {
++            0 => r[2].tree_mask = 3,
++            1 => r[3].slot = 1,
++            2 => r[3].pos += 2,
++            3 => r[0].rope_pos = 0,
++            else => {},
++        }
++        const n: usize = if (mode == 4) 1 else if (mode == 5) 10 else 4;
++        try ref.run(&engine, r[0..n], mode != 6, 9);
++        try t.expectEqual(1, engine.calls);
++        try t.expectEqual(n, engine.widths[0]);
++    }
++}
++test "first failed dispatch aborts remaining rows" {
++    const seq = rows();
++    for (1..10) |idx| {
++        var engine: Mock = .{ .fail_at = idx };
++        try t.expectError(error.Stopped, ref.run(&engine, seq[0..9], true, 9));
++        try t.expectEqual(idx, engine.calls);
++    }
++}
++
++test "reference policy excludes ineligible paths and covers the whole linear copy window" {
++    try t.expect(ref.eligible(true, 1, 1, true, false, true));
++    try t.expect(!ref.eligible(false, 1, 1, true, false, true));
++    try t.expect(!ref.eligible(true, 1, 1, true, false, false));
++    try t.expect(!ref.eligible(true, 2, 1, true, false, true));
++    try t.expect(!ref.eligible(true, 1, 2, true, false, true));
++    try t.expect(!ref.eligible(true, 1, 1, true, true, true));
++    try t.expect(!ref.eligible(true, 1, 1, false, false, true));
++    var r: [16]Row = undefined;
++    for (&r, 0..) |*x, i| {
++        const k: u32 = @intCast(i + 186);
++        x.* = .{ .pos = k, .rope_pos = k, .token = 0 };
++    }
++    for (10..17) |w| {
++        var eng: Mock = .{};
++        try ref.run(&eng, r[0..w], true, 16);
++        try t.expectEqual(w, eng.calls);
++        for (0..w) |i| try t.expectEqual(@as(i32, @intCast(1186 + i)), eng.ids[i]);
++    }
++}

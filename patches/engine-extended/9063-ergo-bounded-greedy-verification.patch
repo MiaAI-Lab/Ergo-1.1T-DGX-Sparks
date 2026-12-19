@@ -1,0 +1,447 @@
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -16,6 +16,9 @@
+     tokens: []const u32, // drafts known on the host (forced, copied, tree); empty when held > 0
+     parents: ?[]const i32, // each row's parent row (row 0: -1) for a tree; null for a chain
+     positions: []const u64, // the absolute position each row's draw is keyed at
++    /// A linear head/copy verifier may omit target picks after the first
++    /// rejection. Forced rows, trees, masks and auxiliary row consumers opt out.
++    allow_rejected_suffix: bool = false,
+     early: bool = false, // also draft each row's first head draft behind the verify (speculate_early)
+     masks: []const u32 = &.{}, // structured output: each row's allowed-token bits (rows x words, lanes/grammar.zig); empty: none
+
+@@ -28,7 +31,14 @@
+ pub const Alternative = struct { tokens: [4]u32, probs: [4]f64 };
+
+ /// A window's results: each row's drawn token, the held drafts the forward verified, and logprob rows when asked.
+-pub const Verified = struct { sampled: []u32, drafts: []u32, rows: []Row = &.{} };
++pub const Verified = struct {
++    /// Can be shortened only on an opted-in window, including the actual
++    /// correction pick. The original proposals remain in drafts for accounting.
++    sampled: []u32,
++    drafts: []u32,
++    rows: []Row = &.{},
++    serial_reference: bool = false,
++};
+
+ /// Tapped cache rows for a drafter: the prompt's until the first verify, then each verify's kept rows until the next.
+ pub const Features = struct {
+@@ -266,7 +276,15 @@
+         return b.vtable.read(b.ptr, handle);
+     }
+     pub fn verify(b: Backend, windows: []const Window, out: []Verified) !void {
+-        return b.vtable.verify(b.ptr, windows, out);
++        if (out.len != windows.len) return error.IncompleteVerification;
++        try b.vtable.verify(b.ptr, windows, out);
++        for (windows, out) |w, o| {
++            if (o.sampled.len == w.rows()) continue;
++            if (o.sampled.len == 0 or o.sampled.len > w.rows() or !o.serial_reference or
++                !w.allow_rejected_suffix or w.early or w.parents != null or w.masks.len != 0 or
++                o.rows.len != 0 or o.drafts.len != w.rows() - 1)
++                return error.IncompleteVerification;
++        }
+     }
+     pub fn keep(b: Backend, windows: []const Window, paths: []const []const u32) !void {
+         return b.vtable.keep(b.ptr, windows, paths);
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -222,7 +222,11 @@
+         const o = try e.conclude(s, plan, out[0].sampled, out[0].rows, tokens, parents, windows[0].positions);
+         if (o.path.len < rows or plan.parents != null or e.backend.keep_full_lone) try e.backend.keep(&windows, &.{o.path});
+         const held_levels = s.held_levels;
+-        const timed_copy = e.cfg.family_mtp and s.drafts and @import("lone_copy.zig").records(e, s, plan.kind);
++        // A series of single-row launches cannot price a batched forward,
++        // even when all proposals matched. The accept counters above stay live.
++        const batched = !out[0].serial_reference;
++        const timed = batched and e.cfg.timed;
++        const timed_copy = batched and e.cfg.family_mtp and s.drafts and @import("lone_copy.zig").records(e, s, plan.kind);
+         const verified: ?f64 = if (timed_copy) e.clock.elapsedMs(.cost) else null;
+         if (e.cfg.family_mtp and s.drafts) {
+             if (early and o.cut == null) {
+@@ -233,7 +237,7 @@
+                 if (early) if (e.backend.vtable.unspeculate) |undo| try undo(e.backend.ptr, s);
+                 try e.draftLate(s, plan.position, o.follow, o.path, null);
+             }
+-            if (e.cfg.timed and (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard))) {
++            if (timed and (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard))) {
+                 const ms = e.clock.elapsedMs(.cost);
+                 const first = s.rounds == 1; // a stream's first round carries the prefill-to-decode switch
+                 try trail.event(e, &.{ f("ev", str("cost")), f("stream", str(s.id)), f("drafts", int(rows - 1)), f("init", .{ .bool = first }), f("ms", ev.bits(ms)) });
+@@ -241,8 +245,8 @@
+                 lone_costs.observe(s, plan.cost_probe_rows, rows, ms);
+             }
+         }
+-        if (e.cfg.copy_guard) try @import("lone_copy.zig").time(e, s, plan.kind, rows, verified);
+-        if (e.cfg.timed and s.graft_room != null and s.rounds > 1) {
++        if (batched and e.cfg.copy_guard) try @import("lone_copy.zig").time(e, s, plan.kind, rows, verified);
++        if (timed and s.graft_room != null and s.rounds > 1) {
+             // the stream's round time beyond its window and head levels, for the lane planner
+             if (e.cfg.lane_costs.get(@intCast(rows))) |w| {
+                 const over = e.clock.elapsedMs(.cost) - w - e.cfg.mtp_step_ms * @as(f64, @floatFromInt(held_levels));
+@@ -252,7 +256,7 @@
+             // the pick that shaped this round, priced from its own measured rounds next time
+             if (priced) |p| s.measured[p.choice].add(e.clock.elapsedMs(.cost) - p.ms);
+         }
+-        if (e.cfg.timed and plan.kind == .head) {
++        if (timed and plan.kind == .head) {
+             // Skip overhead update if root-copy skipped drafting this round (would drag overhead down by ~5 ms!)
+             const skipped_draft = (s.next != null and s.next.?.count == 0);
+             if (!skipped_draft) {
+@@ -274,6 +278,15 @@
+     pub fn conclude(e: *Engine, s: *Stream, p: Plan, sampled: []const u32, rows_lp: []const LogRow, tokens: []const u32, parents: []const i32, positions: []const u64) !Outcome {
+         const a = e.arena.allocator();
+         const rows = tokens.len;
++        // Validate the rejection certificate before following a parent or
++        // mutating any per-stream state. A short all-hit result is incomplete.
++        if (sampled.len != rows) {
++            if (sampled.len == 0 or sampled.len > rows or !p.canStopOnReject() or
++                rows_lp.len != 0 or parents.len != rows or positions.len != rows or
++                !accept.isChain(parents) or sampled[sampled.len - 1] == tokens[sampled.len] or
++                !std.mem.eql(u32, sampled[0 .. sampled.len - 1], tokens[1..sampled.len]))
++                return error.IncompleteVerification;
++        }
+         var path: []u32 = undefined;
+         var committed: std.ArrayList(u32) = .empty;
+         if (p.kind == .forced) {
+@@ -309,7 +322,7 @@
+                     const chain = if (p.branch_from > 0) ds[0..p.branch_from] else ds[0..own_end];
+                     var chain_kept: usize = 0;
+                     for (path[1..]) |r| chain_kept += @intFromBool((p.branch_from == 0 or r < p.branch_from) and r < own_end);
+-                    if (e.backend.head_work) |sink| sink.add(@min(chain.len, own_end) -| 1, chain_kept);
++                    if (e.backend.head_work) |sink| sink.add(@min(sampled.len, @min(chain.len, own_end) -| 1), chain_kept);
+                     try e.rule.observeDepth(win.who(s), std.mem.max(u32, chain), @intCast(chain_kept));
+                 }
+                 var kept_branch: u64 = 0; // the context's graft rows kept, then Recall's
+--- a/zig/src/core/lanes/engine_test.zig
++++ b/zig/src/core/lanes/engine_test.zig
+@@ -623,3 +623,142 @@
+         }
+     }
+ }
++
++test "rejected serial suffix keeps offered proposals but only charges real comparisons" {
++    var cfg = try modelWith(true);
++    defer cfg.deinit(gpa);
++    var target: fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var sink = @import("backend.zig").Backend.HeadWork{};
++    var backend = target.backend();
++    backend.head_work = &sink;
++    var e = Engine.init(gpa, &cfg, backend, clock.clock());
++    defer e.deinit();
++    var s = try sm.Stream.init(gpa, .{ .id = "reject", .prompt = &p1, .max_new = 64, .eos = &.{}, .drafts = true, .ergo_plain_reference = true });
++    defer s.deinit(gpa);
++    s.cache_len = 4095;
++    s.pending = 15;
++    const plan = win.Plan{ .stream = &s, .kind = .head, .position = s.cache_len, .held = 3 };
++    const out = try e.conclude(&s, plan, &.{ 11, 33 }, &.{}, &.{ 15, 11, 12, 13 }, &.{ -1, 0, 1, 2 }, &.{ 4096, 4097, 4098, 4099 });
++    try std.testing.expectEqualSlices(u32, &.{ 11, 33 }, out.got);
++    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, out.path);
++    try std.testing.expectEqual(@as(u64, 4097), s.cache_len);
++    try std.testing.expectEqual(@as(?u32, 33), s.pending);
++    try std.testing.expectEqual(3, s.drafted);
++    try std.testing.expectEqual(1, s.accepted);
++    try std.testing.expectEqual(2, sink.read().verified);
++    try std.testing.expectEqual(1, sink.read().accepted);
++}
++
++test "incomplete targets fail before changing a stream or advancing work counters" {
++    var cfg = try modelWith(true);
++    defer cfg.deinit(gpa);
++    var target: fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var e = Engine.init(gpa, &cfg, target.backend(), clock.clock());
++    defer e.deinit();
++    var s = try sm.Stream.init(gpa, .{ .id = "incomplete", .prompt = &p1, .max_new = 64, .eos = &.{}, .drafts = true, .ergo_plain_reference = true });
++    defer s.deinit(gpa);
++    s.cache_len = 512;
++    s.pending = 1;
++    const plan = win.Plan{ .stream = &s, .kind = .copy, .position = 512, .tokens = &.{ 2, 3, 4 } };
++    const linear = [_]i32{ -1, 0, 1, 2 };
++    const tree = [_]i32{ -1, 0, 0, 1 };
++    const tokens = [_]u32{ 1, 2, 3, 4 };
++    const positions = [_]u64{ 513, 514, 515, 516 };
++    for ([_][]const u32{ &.{}, &.{2}, &.{ 2, 3 }, &.{ 5, 7 }, &.{ 1, 2, 3, 4, 5 } }) |invalid| {
++        try std.testing.expectError(error.IncompleteVerification, e.conclude(&s, plan, invalid, &.{}, &tokens, &linear, &positions));
++    }
++    try std.testing.expectError(error.IncompleteVerification, e.conclude(&s, plan, &.{5}, &.{}, &tokens, &tree, &positions));
++    const forced = win.Plan{ .stream = &s, .kind = .forced, .position = 512, .tokens = &.{ 2, 3, 4 }, .forced = &.{ 2, 3, 4 } };
++    try std.testing.expectError(error.IncompleteVerification, e.conclude(&s, forced, &.{5}, &.{}, &tokens, &linear, &positions));
++    try std.testing.expectEqual(512, s.cache_len);
++    try std.testing.expectEqual(0, s.drafted);
++    try std.testing.expectEqual(0, s.rounds);
++    try std.testing.expect((try win.build(&e, plan, false)).allow_rejected_suffix);
++    try std.testing.expect(!(try win.build(&e, plan, true)).allow_rejected_suffix);
++    try std.testing.expect(!(try win.build(&e, forced, false)).allow_rejected_suffix);
++    const out = try e.conclude(&s, plan, &.{5}, &.{}, &tokens, &linear, &positions);
++    try std.testing.expectEqualSlices(u32, &.{5}, out.got);
++    try std.testing.expectEqual(513, s.cache_len);
++}
++
++const SerialTarget = struct {
++    const be = @import("backend.zig");
++
++    fn verify(ptr: *anyopaque, windows: []const be.Window, results: []be.Verified) anyerror!void {
++        const inner: *fake.Fake = @ptrCast(@alignCast(ptr));
++        try inner.backend().verify(windows, results);
++        for (windows, results) |w, *o| {
++            if (!w.allow_rejected_suffix or w.rows() < 2) continue;
++            o.serial_reference = true;
++            for (o.drafts, 0..) |d, i| {
++                if (d != o.sampled[i]) {
++                    o.sampled = o.sampled[0 .. i + 1];
++                    break;
++                }
++            }
++        }
++    }
++};
++
++test "serial proposal prefix rolls back exactly and cannot teach batch timings" {
++    var cfg = try modelWith(true);
++    defer cfg.deinit(gpa);
++    var target: fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var backend = target.backend();
++    var table = backend.vtable.*;
++    table.verify = SerialTarget.verify;
++    backend.vtable = &table;
++    var sink = @import("backend.zig").Backend.HeadWork{};
++    backend.head_work = &sink;
++    var e = Engine.init(gpa, &cfg, backend, clock.clock());
++    defer e.deinit();
++    var s = try sm.Stream.init(gpa, .{ .id = "serial", .prompt = &p1, .max_new = 128, .eos = &.{}, .drafts = true, .ergo_plain_reference = true });
++    defer s.deinit(gpa);
++    try e.addStream(&s);
++    while (e.activeCount() > 0) try e.step();
++    var history: std.ArrayList(u32) = .empty;
++    defer history.deinit(gpa);
++    try history.appendSlice(gpa, &p1);
++    try std.testing.expectEqual(128, s.emitted().len);
++    for (s.emitted()) |token| {
++        try std.testing.expectEqual(fake.next(history.items, null, history.items.len), token);
++        try history.append(gpa, token);
++    }
++    const work = sink.read();
++    try std.testing.expect(work.verified > 0 and work.accepted > 0 and work.verified < s.drafted);
++    try std.testing.expectEqual(s.accepted, work.accepted);
++    try std.testing.expect(e.rule.greedy_ms.empty());
++    try std.testing.expect(e.rule.round_ms.empty());
++}
++
++test "partial verify must be explicitly authorized by both stream window and backend" {
++    const be = @import("backend.zig");
++    const Fault = struct {
++        fn verify(_: *anyopaque, _: []const be.Window, out: []be.Verified) anyerror!void {
++            out[0].sampled = out[0].sampled[0..1];
++        }
++    };
++    var target: fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var backend = target.backend();
++    var table = backend.vtable.*;
++    table.verify = Fault.verify;
++    backend.vtable = &table;
++    var s = try sm.Stream.init(gpa, .{ .id = "partial", .prompt = &p1, .max_new = 64, .eos = &.{}, .drafts = true, .ergo_plain_reference = true });
++    defer s.deinit(gpa);
++    var picks = [_]u32{ 4, 5 };
++    var drafts = [_]u32{7};
++    for (0..8) |bits| {
++        const w = be.Window{ .stream = &s, .pending = 5, .held = 1, .tokens = &.{}, .parents = null, .positions = &.{ 1, 2 }, .allow_rejected_suffix = bits & 1 != 0, .early = bits & 2 != 0 };
++        var out = [_]be.Verified{.{ .sampled = &picks, .drafts = &drafts, .serial_reference = bits & 4 != 0 }};
++        if (bits == 5) {
++            try backend.verify(&.{w}, &out);
++        } else try std.testing.expectError(error.IncompleteVerification, backend.verify(&.{w}, &out));
++    }
++}
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -112,7 +112,9 @@
+     };
+     try e.backend.keep(windows, paths);
+     // A partial batch no longer matches the width selected for this price trial.
+-    if (e.cfg.timed and (!e.backend.isolate_grammar_errors or plans.len == entries.len)) {
++    // A single surviving lane may have used the serial reference path.
++    const serial = out.len == 1 and out[0].serial_reference;
++    if (e.cfg.timed and !serial and (!e.backend.isolate_grammar_errors or plans.len == entries.len)) {
+         // the drafts budgets priced past each stream's first are no part of the round's overhead
+         var steps: i64 = 0;
+         for (budgets) |d| steps = if (e.cfg.draft_streams and depth.pricedBatched()) @max(steps, d - 1) else steps + @max(0, d - 1);
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -41,6 +41,14 @@
+     grammar_from: u32 = 0, // the first row the grammar drafted itself (0: none)
+     recalled: bool = false, // the copy came from Recall's record
+     graft_recalled: []const bool = &.{}, // each row from branch_from: a Recall candidate grafted it
++
++    pub fn canStopOnReject(p: Plan) bool {
++        const s = p.stream;
++        return s.ergo_plain_reference and s.drafts and s.grammar == null and s.logprobs == null and
++            (s.sampling == null or s.sampling.?.temperature <= 0) and (p.kind == .head or p.kind == .copy) and
++            p.forced.len == 0 and p.parents == null and p.lanes == null and p.grammar_from == 0 and
++            p.masks.len == 0 and p.branch_from == 0;
++    }
+
+     pub fn count(p: Plan) usize {
+         return p.held + p.tokens.len;
+@@ -583,7 +591,7 @@
+     const ds = try accept.depths(a, parents);
+     const positions = try a.alloc(u64, rows);
+     for (positions, ds) |*x, d| x.* = p.position + 1 + d;
+-    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .masks = p.masks };
++    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .masks = p.masks, .allow_rejected_suffix = !early and p.canStopOnReject() };
+ }
+
+ pub fn rowParents(e: *Engine, w: be.Window) ![]const i32 {
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -1404,10 +1404,16 @@
+                 l.reported_plain_reference = true;
+                 std.log.info("ergo greedy reference: single-stream non-thinking target, one row per pass", .{});
+             }
+-            ref.run(l.e, rows[0..n], split, max_window) catch |err| {
++            const may_stop = split and windows[0].allow_rejected_suffix and windows[0].parents == null and
++                !windows[0].early and windows[0].masks.len == 0 and out[0].rows.len == 0;
++            const executed = ref.runChecked(l.e, rows[0..n], split, may_stop, max_window, l.e.w.cfg.vocab_size) catch |err| {
+                 l.poison(err);
+                 return err;
+             };
++            if (split) {
++                out[0].sampled = out[0].sampled[0..executed];
++                out[0].serial_reference = true;
++            }
+         } else {
+             l.e.forwardSample(rows[0..n], rules[0..n], metas[0..n], if (l.dspark_rej and l.e.dr != null) draft_idx[0..n] else null) catch |err| {
+                 l.poison(err);
+@@ -1459,9 +1465,12 @@
+             const nr = w.rows();
+             const n_drafts = nr - 1;
+             lane.last_granted = @intCast(n_drafts);
+-            lane.progress.verified(@intCast(w.positions[0] - 1), nr);
++            // The logical window still includes every offered proposal. Only
++            // dispatched rows wrote KV and have a target result.
++            const executed = o.sampled.len;
++            lane.progress.verified(@intCast(w.positions[0] - 1), executed);
+             lane.has_verified = true;
+-            for (0..nr) |r| {
++            for (0..executed) |r| {
+                 o.sampled[r] = if (all_greedy)
+                     @intCast(l.e.ids[r0 + r])
+                 else
+@@ -1524,7 +1533,7 @@
+                     }
+                 } else {
+                     if (nr >= 3 and lane.nheld >= 2 and o.drafts[0] == lane.held[0] and o.drafts[1] == lane.held[1]) ab_row = 2;
+-                    for (0..n_drafts) |j| {
++                    for (0..@min(n_drafts, executed)) |j| {
+                         const dt = if (j < w.held) lane.held[j] else w.tokens[j - w.held];
+                         if (o.sampled[j] == dt) {
+                             acc += 1;
+@@ -1733,9 +1742,10 @@
+                     }
+                 }
+                 if (l.conf_log) {
+-                    std.log.info("ergo conf: streams={d} total_rows={d} held={d} nheld={d} acc={d} greedy={} c=[{d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}]", .{
++                    std.log.info("ergo conf: streams={d} offered_rows={d} executed_rows={d} held={d} nheld={d} acc={d} greedy={} c=[{d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}]", .{
+                         windows.len,
+                         n,
++                        if (o.serial_reference) executed else n,
+                         w.held,
+                         lane.nheld,
+                         acc,
+--- a/zig/src/families/ergo/greedy_reference.zig
++++ b/zig/src/families/ergo/greedy_reference.zig
+@@ -2,13 +2,31 @@
+ //! Keep proposals, order, positions and acceptance unchanged. Dispatch a separate
+ //! target pass per row so the greedy verifier uses the ordinary decode shape.
+ pub fn run(engine: anytype, rows: anytype, enabled: bool, comptime limit: usize) !void {
+-    if (!enabled or !linear(rows, limit)) return engine.forwardGreedy(rows);
++    _ = try runChecked(engine, rows, enabled, false, limit, @import("std").math.maxInt(u32));
++}
++
++/// Return the number of valid target picks. Only a plain proposal chain
++/// may stop at a disagreement. Never invent a result for a discarded row.
++pub fn runChecked(engine: anytype, rows: anytype, enabled: bool, reject_suffix: bool, comptime limit: usize, vocab_size: usize) !usize {
++    if (!enabled or !linear(rows, limit)) {
++        try engine.forwardGreedy(rows);
++        for (engine.ids[0..rows.len]) |id| {
++            if (id < 0 or id >= vocab_size) return error.InvalidTargetToken;
++        }
++        return rows.len;
++    }
+     var picks: [limit]i32 = undefined;
++    var valid: usize = 0;
+     for (0..rows.len) |i| {
+         try engine.forwardGreedy(rows[i..][0..1]);
+-        picks[i] = engine.ids[0];
++        const id = engine.ids[0];
++        if (id < 0 or id >= vocab_size) return error.InvalidTargetToken;
++        picks[i] = id;
++        valid += 1;
++        if (reject_suffix and valid < rows.len and id != rows[valid].token) break;
+     }
+-    @memcpy(engine.ids[0..rows.len], picks[0..rows.len]);
++    @memcpy(engine.ids[0..valid], picks[0..valid]);
++    return valid;
+ }
+
+ pub fn linear(rows: anytype, comptime limit: usize) bool {
+--- a/zig/src/families/ergo/greedy_reference_test.zig
++++ b/zig/src/families/ergo/greedy_reference_test.zig
+@@ -82,3 +82,53 @@
+         for (0..w) |i| try t.expectEqual(@as(i32, @intCast(1186 + i)), eng.ids[i]);
+     }
+ }
++
++const Chain = struct {
++    ids: [36]i32 = @splat(-1),
++    calls: usize = 0,
++    miss: ?usize = null,
++    pub fn forwardGreedy(self: *Chain, seq: []const Row) !void {
++        if (seq.len != 1 or seq[0].token != self.calls + 5) return error.InvalidInput;
++        if (self.miss) |m| if (self.calls > m) return error.UnreachableForward;
++        @memset(&self.ids, -1);
++        self.ids[0] = if (self.calls == self.miss) 91 else @intCast(6 + self.calls);
++        self.calls += 1;
++    }
++};
++test "a rejected chain stops on the correction, full hits include the bonus row" {
++    for ([_]u32{ 32, 4095, 70154, 262126 }) |position| {
++        var seq: [16]Row = undefined;
++        for (&seq, 0..) |*row, j| {
++            const at = position + @as(u32, @intCast(j));
++            row.* = .{ .token = @intCast(5 + j), .pos = at, .rope_pos = at };
++        }
++        for (2..17) |n| {
++            for (0..n) |accepted| {
++                const all_hit = accepted + 1 == n;
++                var e = Chain{ .miss = if (all_hit) null else accepted };
++                const count = try ref.runChecked(&e, seq[0..n], true, true, 16, 262144);
++                try t.expectEqual(accepted + 1, count);
++                try t.expectEqual(count, e.calls);
++                for (0..accepted) |i| try t.expectEqual(@as(i32, @intCast(6 + i)), e.ids[i]);
++                try t.expectEqual(if (all_hit) @as(i32, @intCast(6 + accepted)) else 91, e.ids[accepted]);
++            }
++        }
++    }
++}
++
++test "an invalid target id can never be committed as a correction" {
++    const Invalid = struct {
++        ids: [16]i32 = @splat(0),
++        value: i32,
++        pub fn forwardGreedy(self: *@This(), seq: []const Row) !void {
++            self.ids[seq.len - 1] = self.value;
++        }
++    };
++    const seq = rows();
++    for ([_]bool{ true, false }) |split| {
++        for ([_]i32{ -1, 262144, 262145 }) |id| {
++            var e = Invalid{ .value = id };
++            try t.expectError(error.InvalidTargetToken, ref.runChecked(&e, seq[0..3], split, true, 16, 262144));
++        }
++    }
++}

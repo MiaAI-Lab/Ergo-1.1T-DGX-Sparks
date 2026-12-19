@@ -1,0 +1,627 @@
+--- a/zig/src/core/engine_request.zig
++++ b/zig/src/core/engine_request.zig
+@@ -31,6 +31,8 @@
+     drafts: bool = true,
+     // R8: keep the initial chat mode independent of a later thought close.
+     ergo_plain_reference: bool = false,
++    // True only when the caller permits automatic scheduling of an Ergo draft head.
++    ergo_auto_draft: bool = false,
+     /// Background work yields to foreground arrivals.
+     background: bool = false,
+     /// The prompt length its kept states count as (0: its own); a pass prefilling a reply carries that request's.
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -104,6 +104,7 @@
+         .penalties = r.penalties,
+         .drafts = r.drafts,
+         .ergo_plain_reference = r.ergo_plain_reference,
++        .ergo_auto_draft = r.ergo_auto_draft,
+         .proposer = job.custom orelse job.proposer.proposer(),
+         .recall = recall,
+         .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -409,7 +409,9 @@
+     /// Read the kept rows with their following tokens and ask the head for the next round's drafts.
+     pub fn draftLate(e: *Engine, s: *Stream, start: u64, follow: []const u32, path: []const u32, budget: ?i64) !void {
+         var w = win.who(s);
+-        const d: u32 = @intCast(try e.rule.headDepth(&w, budget, win.probe(e)));
++        // Depth zero still submits the accepted path (including KV relocations).
++        const serial = e.alone and budget == null and s.skipAutoHead();
++        const d: u32 = if (serial) 0 else @intCast(try e.rule.headDepth(&w, budget, win.probe(e)));
+         const request: be.DraftRequest = .{ .stream = s, .follow = follow, .rows = path, .start = start, .position = s.cache_len + 1, .depth = d };
+         if (!e.late.put(e.backend.defer_lone_draft and e.alone, request)) try e.askDrafts(&.{request});
+     }
+--- a/zig/src/core/lanes/open.zig
++++ b/zig/src/core/lanes/open.zig
+@@ -144,6 +144,8 @@
+
+ /// The first drafts' depth for `reach`.
+ pub fn firstDepth(e: *Engine, s: *Stream, reach: Reach) !u32 {
++    // At admission this stream has not yet been appended to live.
++    if (s.skipAutoHead() and e.activeCount() == 0) return 0;
+     var who = win.who(s);
+     const d = if (reach == .head and e.cfg.node_probabilities) try e.rule.headDepth(&who, null, win.probe(e)) else try e.rule.depth(who);
+     return @intCast(if (e.cfg.shared_mtp_cap > 0 and e.live.items.len > 0) @min(d, e.cfg.shared_mtp_cap) else d); // joins a shared round
+--- a/zig/src/core/lanes/lanes.zig
++++ b/zig/src/core/lanes/lanes.zig
+@@ -73,6 +73,7 @@
+ test {
+     std.testing.refAllDecls(@This());
+     _ = @import("engine_test.zig");
++    _ = @import("ergo_auto_test.zig");
+     _ = @import("round_receipt.zig");
+     _ = @import("plain_streams_test.zig");
+     _ = @import("deep_chain_test.zig");
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -127,6 +127,8 @@
+     penalties: Penalties = .{}, // where the backend applies them (Backend.VTable.penalties)
+     drafts: bool = true,
+     ergo_plain_reference: bool = false,
++    // True only when the caller permits automatic scheduling of an Ergo draft head.
++    ergo_auto_draft: bool = false,
+     proposer: ?Proposer = null,
+     recall: ?*Reader = null, // copies and grafts from the record of earlier requests (lanes/recall.zig)
+     stop_check: ?StopCheck = null,
+@@ -169,6 +171,8 @@
+     penalties: Penalties = .{},
+     drafts: bool,
+     ergo_plain_reference: bool = false,
++    // True only when the caller permits automatic scheduling of an Ergo draft head.
++    ergo_auto_draft: bool = false,
+     proposer: ?Proposer,
+     recall: ?*Reader,
+     stop_check: ?StopCheck,
+@@ -263,6 +267,15 @@
+     draft_chances: std.ArrayList(f64) = .empty, // last full head prices, retained through zero-row rounds
+     draft_chances_cut: ?usize = null, // first chance a cut left unknown (null: measured); a chances hook marks it
+     copy_width: ?u32 = null,
++    /// Serial target verification cannot amortize a neural head over rows.
++    /// Keep consuming target KV so the next shared round can ask again.
++    pub fn skipAutoHead(s: *const Stream) bool {
++        if (!s.ergo_auto_draft or !s.ergo_plain_reference or !s.drafts) return false;
++        if (s.sampling) |rule| if (rule.temperature != 0) return false;
++        return s.grammar == null and s.logprobs == null and s.prompt_logprobs == null and !s.penalties.active() and
++            !s.think_open and s.think_budget == 0 and s.force.items.len == 0;
++    }
++
+     pub fn init(gpa: Allocator, spec: Spec) !Stream {
+         var s: Stream = .{
+             .id = spec.id,
+@@ -275,6 +288,7 @@
+             .penalties = spec.penalties,
+             .drafts = spec.drafts,
+             .ergo_plain_reference = spec.ergo_plain_reference,
++            .ergo_auto_draft = spec.ergo_auto_draft,
+             .proposer = if (spec.drafts) spec.proposer else null,
+             .recall = if (spec.drafts) spec.recall else null,
+             .stop_check = spec.stop_check,
+--- /dev/null
++++ b/zig/src/core/lanes/ergo_auto_test.zig
+@@ -0,0 +1,364 @@
++//! Default no-thinking C1 suppresses neural proposals only. The same live
++//! stream can rejoin a shared round and still copy from its context.
++const std = @import("std");
++const t = std.testing;
++const fake = @import("fake.zig");
++const sm = @import("stream.zig");
++const be = @import("backend.zig");
++const Config = @import("config.zig").Config;
++const Engine = @import("engine.zig").Engine;
++const gpa = t.allocator;
++const prompt = [_]u32{ 3, 7, 9, 2, 81, 6, 29, 12 };
++
++fn config() !Config {
++    return Config.init(gpa, .{
++        .exact_width = 16,
++        .mtp = true,
++        .gpu_tokens = false,
++        .speculate = true,
++        .speculate_early = false,
++        .drafts = 4,
++        .fixed_draft_block = true,
++        .hidden_rows = true,
++        .draft_streams = true,
++        .root_copies = true,
++        .copy_match = 4,
++        .batch_rows = 32,
++        .max_streams = 4,
++    }, 16, 15);
++}
++
++fn automatic() sm.Spec {
++    return .{ .id = "A", .prompt = &prompt, .max_new = 64, .ergo_plain_reference = true, .ergo_auto_draft = true };
++}
++
++test "Ergo auto C1 still absorbs every row but holds no neural drafts" {
++    var cfg = try config();
++    defer cfg.deinit(gpa);
++    var target = fake.Fake{ .gpa = gpa };
++    defer target.deinit();
++    var clock = fake.FixedClock{};
++    var backend = target.backend();
++    backend.first_before_draft = true;
++    // Check the typed callback itself, including every retained token and
++    // the initial feed. A missing callback or an empty list cannot pass.
++    const Check = struct {
++        fn absorb(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
++            const inner: *fake.Fake = @ptrCast(@alignCast(ptr));
++            try t.expectEqual(1, requests.len);
++            const req = requests[0];
++            try t.expectEqual(0, req.depth);
++            try t.expectEqual(prompt.len + inner.drafts_calls + 1, req.position);
++            try t.expectEqual(req.stream.cache_len + 1, req.position);
++            if (inner.drafts_calls == 0) {
++                try t.expect(req.rows == null and req.first != null);
++                try t.expectEqual(req.stream.pending.?, req.first.?.value);
++            } else {
++                try t.expectEqual(req.position - 2, req.start);
++                try t.expectEqualSlices(u32, &.{0}, req.rows.?);
++                try t.expectEqualSlices(u32, &.{req.stream.pending.?}, req.follow);
++            }
++            try inner.backend().draft(requests);
++        }
++    };
++    var table = backend.vtable.*;
++    table.draft = Check.absorb;
++    backend.vtable = &table;
++    var sink = be.Backend.HeadWork{};
++    backend.head_work = &sink;
++    var e = Engine.init(gpa, &cfg, backend, clock.clock());
++    defer e.deinit();
++    var s = try sm.Stream.init(gpa, automatic());
++    defer s.deinit(gpa);
++    try e.addStream(&s);
++    try t.expectEqual(1, target.drafts_calls);
++    try t.expectEqual(0, s.next.?.count);
++    while (e.activeCount() > 0) {
++        if (e.steps >= s.max_new) return error.SoloRoundDidNotFinish;
++        try cacheMatches(&target, &s);
++        const before = target.drafts_calls;
++        try e.step();
++        try t.expectEqual(before + 1, target.drafts_calls);
++        if (!s.finished) try t.expectEqual(0, s.next.?.count);
++    }
++    try expectSerial(&s);
++    try t.expectEqual(0, s.drafted);
++    try t.expectEqual(0, s.accepted);
++    try t.expectEqual(0, sink.read().verified);
++}
++
++fn expectSerial(s: *const sm.Stream) !void {
++    try t.expectEqual(s.max_new, s.emitted().len);
++    for (s.emitted(), s.prompt_len..) |got, pos| {
++        try t.expectEqual(fake.next(s.context.items[0..pos], s.sampling, pos), got);
++    }
++}
++
++fn cacheMatches(target: *const fake.Fake, s: *sm.Stream) !void {
++    if (s.finished) {
++        try t.expect(target.cache(s) == null);
++        return;
++    }
++    const cache = target.cache(s) orelse return error.MissingLiveCache;
++    try t.expectEqual(s.cache_len, cache.len);
++    try t.expectEqualSlices(u32, s.context.items[0..cache.len], cache);
++    try t.expectEqual(s.context.items[cache.len], s.pending.?);
++}
++
++fn interleave(first: bool, second: bool) !void {
++    var cfg = try config();
++    defer cfg.deinit(gpa);
++    cfg.node_probabilities = true;
++    var target = fake.Fake{ .gpa = gpa, .head_accepts = 1 };
++    defer target.deinit();
++    var clock = fake.FixedClock{};
++    var backend = target.backend();
++    backend.first_before_draft = true;
++    var sink = be.Backend.HeadWork{};
++    backend.head_work = &sink;
++    var e = Engine.init(gpa, &cfg, backend, clock.clock());
++    defer e.deinit();
++    var left = automatic();
++    left.drafts = first;
++    left.max_new = 96;
++    var right = automatic();
++    right.id = "B";
++    right.prompt = &.{ 12, 23, 35, 71 };
++    right.drafts = second;
++    right.max_new = 13;
++    var a = try sm.Stream.init(gpa, left);
++    defer a.deinit(gpa);
++    var b = try sm.Stream.init(gpa, right);
++    defer b.deinit(gpa);
++    try e.addStream(&a);
++    for (0..3) |_| try e.step();
++    try t.expectEqual(0, a.drafted);
++    try t.expectEqual(0, sink.read().verified);
++    try cacheMatches(&target, &a);
++    // Engine.alone is still true from A's previous step. B nevertheless
++    // joins a live request even if A does not draft at all.
++    try e.addStream(&b);
++    if (second) try t.expect(b.next.?.count > 0) else try t.expect(b.next == null);
++    try e.step();
++    if (first) try t.expect(a.next.?.count > 0) else try t.expect(a.next == null);
++    var rounds: usize = 0;
++    while (e.activeCount() == 2) : (rounds += 1) {
++        if (rounds > 20) return error.SharedRoundDidNotFinish;
++        try cacheMatches(&target, &a);
++        try cacheMatches(&target, &b);
++        try e.step();
++    }
++    try t.expect(!a.finished and b.finished);
++    try t.expectEqual(first, a.drafted > 0);
++    try t.expectEqual(second, b.drafted > 0);
++    try t.expectEqual(if (first and second) @as(usize, 2) else 1, target.drafts_most);
++    // Consume any proposals already paid for by the final shared round.
++    try e.step();
++    if (first) try t.expectEqual(0, a.next.?.count);
++    const last = sink.read();
++    try t.expect(last.verified > 0 and last.accepted > 0);
++    const prior_calls = target.drafts_calls;
++    while (e.activeCount() > 0) {
++        if (e.steps > 120) return error.SoloRoundDidNotFinish;
++        try cacheMatches(&target, &a);
++        try e.step();
++    }
++    try t.expectEqual(first, target.drafts_calls > prior_calls);
++    try t.expectEqual(last.verified, sink.read().verified);
++    try t.expectEqual(a.drafted + b.drafted, e.drafted);
++    try t.expectEqual(a.accepted + b.accepted, e.accepted);
++    try t.expectEqual(e.accepted, last.accepted);
++    try t.expectEqual(e.drafted, last.verified);
++    try cacheMatches(&target, &a);
++    try cacheMatches(&target, &b);
++    try expectSerial(&a);
++    try expectSerial(&b);
++}
++
++test "Ergo auto first admission and shared budgets follow active streams, not the number of drafting requests" {
++    try interleave(true, true);
++    try interleave(true, false);
++    try interleave(false, true);
++}
++
++test "Ergo auto preserves explicit on, off, thinking and sampled single calls" {
++    for (0..4) |which| {
++        var cfg = try config();
++        defer cfg.deinit(gpa);
++        var target = fake.Fake{ .gpa = gpa, .head_accepts = 1 };
++        defer target.deinit();
++        var clock = fake.FixedClock{};
++        var backend = target.backend();
++        backend.first_before_draft = true;
++        var sink = be.Backend.HeadWork{};
++        backend.head_work = &sink;
++        var e = Engine.init(gpa, &cfg, backend, clock.clock());
++        defer e.deinit();
++        var spec = automatic();
++        if (which < 2) {
++            spec.ergo_auto_draft = false;
++            spec.drafts = which == 0;
++        }
++        if (which == 2) spec.ergo_plain_reference = false;
++        if (which == 3) spec.sampling = .{ .seed = 32, .temperature = 0.5 };
++        var s = try sm.Stream.init(gpa, spec);
++        defer s.deinit(gpa);
++        try e.addStream(&s);
++        if (which != 1) try t.expect(s.next.?.count > 0);
++        while (e.activeCount() > 0) {
++            if (e.steps > 80) return error.SoloRoundDidNotFinish;
++            try e.step();
++        }
++        try t.expectEqual(which != 1, target.drafts_calls > 0);
++        try t.expectEqual(which != 1, sink.read().verified > 0);
++        try t.expectEqual(s.drafted, sink.read().verified);
++        try t.expectEqual(s.accepted, sink.read().accepted);
++        try expectSerial(&s);
++    }
++}
++
++test "Ergo auto keeps real suffix copies, without charging the neural head" {
++    const SuffixLookup = @import("proposer.zig").SuffixLookup;
++    var matcher = try SuffixLookup.init(gpa, .{ .min_match = 4 });
++    defer matcher.deinit();
++    var cfg = try config();
++    defer cfg.deinit(gpa);
++    const pattern = [_]u32{ 11, 12, 13 };
++    const base = pattern ++ pattern ++ pattern ++ pattern ++ pattern ++ pattern ++ pattern ++ pattern;
++    var target = fake.Fake{ .gpa = gpa, .cycle_after = 0, .probe_prompt = base.len, .pattern = &pattern };
++    defer target.deinit();
++    var clock = fake.FixedClock{};
++    var backend = target.backend();
++    var sink = be.Backend.HeadWork{};
++    backend.first_before_draft = true;
++    backend.head_work = &sink;
++    var e = Engine.init(gpa, &cfg, backend, clock.clock());
++    defer e.deinit();
++    var spec = automatic();
++    spec.prompt = &base;
++    spec.proposer = matcher.proposer();
++    var s = try sm.Stream.init(gpa, spec);
++    defer s.deinit(gpa);
++    try e.addStream(&s);
++    while (e.activeCount() > 0) {
++        if (e.steps > 80) return error.CopyDidNotFinish;
++        try t.expectEqual(0, s.next.?.count);
++        try e.step();
++    }
++    try t.expect(s.drafted > 0 and s.accepted > 0);
++    try t.expectEqual(0, sink.read().verified);
++    try t.expectEqual(0, sink.read().accepted);
++    try t.expectEqual(64, s.emitted().len);
++    for (s.emitted(), 0..) |id, i| try t.expectEqual(pattern[i % 3], id);
++}
++
++test "Ergo auto explicit nonzero late budget survives a solo round" {
++    var cfg = try config();
++    defer cfg.deinit(gpa);
++    var target = fake.Fake{ .gpa = gpa };
++    defer target.deinit();
++    var clock = fake.FixedClock{};
++    var backend = target.backend();
++    backend.first_before_draft = true;
++    var e = Engine.init(gpa, &cfg, backend, clock.clock());
++    defer e.deinit();
++    var s = try sm.Stream.init(gpa, automatic());
++    defer s.deinit(gpa);
++    try e.addStream(&s);
++    try e.step();
++    try t.expect(e.alone);
++    try t.expectEqual(0, s.next.?.count);
++    try e.draftLate(&s, prompt.len, &.{s.pending.?}, &.{0}, 2);
++    try t.expectEqual(2, s.next.?.count);
++    try e.step();
++    try t.expectEqual(2, s.drafted);
++    try t.expectEqual(0, s.next.?.count);
++    while (e.activeCount() > 0) {
++        if (e.steps > 80) return error.SoloRoundDidNotFinish;
++        try e.step();
++    }
++    try expectSerial(&s);
++}
++
++test "Ergo auto omitted, explicit on and off match for cold, P minus one reuse and refused restore" {
++    var cfg = try config();
++    defer cfg.deinit(gpa);
++    var target = fake.Fake{ .gpa = gpa };
++    defer target.deinit();
++    var clock = fake.FixedClock{};
++    var backend = target.backend();
++    backend.first_before_draft = true;
++    var e = Engine.init(gpa, &cfg, backend, clock.clock());
++    defer e.deinit();
++    var ids: [4097]u32 = undefined;
++    for (&ids, 0..) |*v, i| v.* = @intCast((i * 17 + 15) % fake.vocab);
++    var saved: std.ArrayList(u32) = .empty;
++    defer saved.deinit(gpa);
++    try saved.appendSlice(gpa, ids[0 .. ids.len - 1]);
++    var reference: [128]u32 = undefined;
++    for (0..3) |restore| {
++        target.refuse_restores = restore == 2;
++        for (0..3) |choice| {
++            var spec = automatic();
++            spec.prompt = &ids;
++            spec.max_new = reference.len;
++            spec.drafts = choice != 0;
++            spec.ergo_auto_draft = choice == 2;
++            if (restore != 0) spec.reuse = .{ .at = ids.len - 1, .saved = &saved };
++            var s = try sm.Stream.init(gpa, spec);
++            defer s.deinit(gpa);
++            try e.addStream(&s);
++            try t.expectEqual(if (restore == 1) @as(u32, ids.len - 1) else 0, s.cached);
++            try t.expectEqual(restore == 2, s.reuse_failed);
++            while (e.activeCount() > 0) {
++                if (e.steps > 9 * reference.len) return error.ReplayDidNotFinish;
++                try cacheMatches(&target, &s);
++                try e.step();
++            }
++            try t.expectEqual(reference.len, s.emitted().len);
++            try t.expectEqual(choice == 1, s.drafted > 0);
++            if (restore == 0 and choice == 0) @memcpy(&reference, s.emitted()) else try t.expectEqualSlices(u32, &reference, s.emitted());
++        }
++    }
++}
++
++test "Ergo auto requires a plain greedy stream without grammar, logprobs or pending force" {
++    var classes = @import("engine_test.zig").Classes{};
++    var constraint = @import("grammar.zig").Constraint.init(classes.rules(), (fake.vocab + 31) / 32, null);
++    for (0..16) |which| {
++        var spec = automatic();
++        switch (which) {
++            0 => {},
++            1 => spec.sampling = .{ .temperature = 0, .seed = 781 },
++            2 => spec.ergo_auto_draft = false,
++            3 => spec.drafts = false,
++            4 => spec.ergo_plain_reference = false,
++            5 => spec.sampling = .{ .temperature = 0.01, .seed = 42, .top_k = 1 },
++            6 => spec.grammar = &constraint,
++            7 => spec.logprobs = 1,
++            8 => spec.prompt_logprobs = 1,
++            9 => {},
++            10 => {
++                constraint.active = false;
++                constraint.after = 91;
++                spec.grammar = &constraint;
++            },
++            11 => spec.penalties.presence = 0.2,
++            12 => spec.penalties.frequency = 0.7,
++            13 => spec.think_open = true,
++            14 => {
++                spec.think_open = false;
++                spec.think_budget = 6;
++            },
++            15 => spec.sampling = .{ .seed = 15, .temperature = std.math.nan(f64) },
++            else => unreachable,
++        }
++        var s = try sm.Stream.init(gpa, spec);
++        defer s.deinit(gpa);
++        if (which == 9) try s.force.append(gpa, 90);
++        t.expectEqual(which < 2, s.skipAutoHead()) catch |err| {
++            std.debug.print("auto policy case {d}\n", .{which});
++            return err;
++        };
++    }
++}
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -306,6 +306,7 @@
+         // Keep cold prefill identical when toggling draft. Verification
+         // independently requires stream.drafts before using proposals.
+         .ergo_plain_reference = !thinking and reply_text.isErgo(srv.markers),
++        .ergo_auto_draft = drafts and draft_field == null and !thinking and reply_text.isErgo(srv.markers),
+         .background = background,
+         .history_len = @intCast(rendered.history_len),
+         .rewind_len = @intCast(rendered.rewind_len),
+@@ -347,6 +348,7 @@
+         if (stops_opt.ignore_eos or stops_opt.strings.len != 0)
+             return cx.refuse("Ergo structured replies require the grammar's own end token, without stop strings or ignore_eos");
+         request.drafts = false;
++        request.ergo_auto_draft = false;
+     }
+     if (reasoning) {
+         const budget_field = f.get("thinking_budget");
+--- a/zig/src/server/metrics.zig
++++ b/zig/src/server/metrics.zig
+@@ -150,7 +150,7 @@
+         }
+         try gauge(w, "prompt_tokens_total", "counter", "Prompt tokens of finished requests.", snap.prompt);
+         try gauge(w, "generation_tokens_total", "counter", "Generated tokens of finished requests.", snap.generation);
+-        try gauge(w, "mtp_drafted_total", "counter", "Draft tokens verified on finished requests.", snap.drafted);
++        try gauge(w, "mtp_drafted_total", "counter", "Draft tokens offered on finished requests.", snap.drafted);
+         try gauge(w, "mtp_accepted_total", "counter", "Draft tokens kept on finished requests.", snap.accepted);
+         try gauge(w, "kept_tool_calls_unoffered_total", "counter", "Tool-call envelopes kept as text because they named a tool the request did not offer.", snap.kept_unoffered);
+         try gauge(w, "kept_tool_calls_malformed_total", "counter", "Tool-call envelopes kept as text because their markup did not parse.", snap.kept_malformed);
+@@ -254,7 +254,7 @@
+         const live = streams[0..@min(status.streams, streams.len)];
+         try family(w, "kv_cache_usage_ratio", "gauge", "Tokens in a stream cache divided by that stream's context window.");
+         try pools(w, "kv_cache_usage_ratio", "pool", live, window);
+-        try gauge(w, "mtp_drafted_total", "counter", "Draft tokens verified on finished requests.", snap.drafted);
++        try gauge(w, "mtp_drafted_total", "counter", "Draft tokens offered on finished requests.", snap.drafted);
+         try gauge(w, "mtp_accepted_total", "counter", "Draft tokens kept on finished requests.", snap.accepted);
+         try gauge(w, "kept_tool_calls_unoffered_total", "counter", "Tool-call envelopes kept as text because they named a tool the request did not offer.", snap.kept_unoffered);
+         try gauge(w, "kept_tool_calls_malformed_total", "counter", "Tool-call envelopes kept as text because their markup did not parse.", snap.kept_malformed);
+@@ -276,7 +276,7 @@
+         try gauge(w, "num_requests_waiting", "gauge", "Requests queued or held until a lane is free. A mirror of tensorfold:requests_waiting.", status.waiting);
+         try family(w, "kv_cache_usage_perc", "gauge", "A stream's cache occupancy under vLLM's name; same streams and ratios as tensorfold:kv_cache_usage_ratio.");
+         try pools(w, "kv_cache_usage_perc", "stream", live, window);
+-        try gauge(w, "spec_decode_num_draft_tokens_total", "counter", "Draft tokens verified on finished requests, this server's single draft counter.", snap.drafted);
++        try gauge(w, "spec_decode_num_draft_tokens_total", "counter", "Draft tokens offered on finished requests, including any unverified suffix.", snap.drafted);
+         try gauge(w, "spec_decode_num_accepted_tokens_total", "counter", "Draft tokens kept on finished requests.", snap.accepted);
+         if (keeps) {
+             try gauge(w, "prefix_cache_queries_total", "counter", "Prompt tokens of finished requests, looked up in the kept prompt states, under vLLM's name.", snap.prompt);
+@@ -451,6 +451,9 @@
+     try m.render(std.testing.io, &out.writer, stub.status_value, &.{}, stub.info_value, stub.memory_value, 4096);
+     const body = out.written();
+     try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:generation_tokens_running 3") != null);
++    try std.testing.expect(std.mem.indexOf(u8, body, "# HELP tensorfold:mtp_drafted_total Draft tokens offered") != null);
++    try std.testing.expect(std.mem.indexOf(u8, body, "# HELP tensorfold:spec_decode_num_draft_tokens_total Draft tokens offered") != null);
++    try std.testing.expect(std.mem.indexOf(u8, body, "Draft tokens verified on finished requests") == null);
+     try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:decode_rounds_total 2") != null);
+     try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:request_prefill_seconds_sum 0.25") != null);
+     try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:request_time_per_output_token_seconds_sum 1") != null);
+--- a/zig/src/server/responses_owner_test.zig
++++ b/zig/src/server/responses_owner_test.zig
+@@ -23,6 +23,7 @@
+     foreign_body: ?[]u8 = null,
+     submitted: usize = 0,
+     observed_draft: ?bool = null,
++    observed_auto: ?bool = null,
+
+     fn init(f: *Fixture, keys: []const []const u8) !void {
+         var why: []const u8 = "";
+@@ -61,6 +62,7 @@
+         const f: *Fixture = @ptrCast(@alignCast(ptr));
+         f.submitted += 1;
+         f.observed_draft = req.drafts;
++        f.observed_auto = req.ergo_auto_draft;
+         sink.event(sink.ctx, rid, &.{ .prefilled = 0 });
+         sink.event(sink.ctx, rid, &.{ .tokens = &.{ 'o', 'k' } });
+         if (f.probe) {
+@@ -260,6 +262,7 @@
+                 try t.expectEqual(@as(u16, 200), got.status);
+                 try t.expectEqual(before + 1, f.submitted);
+                 try t.expectEqual(expected, f.observed_draft.?);
++                try t.expectEqual(field.len == 0, f.observed_auto.?);
+             }
+         }
+     }
+@@ -269,6 +272,16 @@
+     f.srv.config.use_drafts = false;
+     try t.expectEqual(@as(u16, 200), (try f.http(a, "POST", "/v1/completions", null, "{\"prompt\":\"hi\",\"draft\":true}")).status);
+     try t.expectEqual(false, f.observed_draft.?);
++    try t.expectEqual(false, f.observed_auto.?);
+     f.srv.markers = other;
+     try t.expectEqual(@as(u16, 200), (try f.http(a, "POST", "/v1/completions", null, "{\"prompt\":\"hi\",\"draft\":\"false\"}")).status);
+-}
++
++    f.srv.config.use_drafts = true;
++    try t.expectEqual(@as(u16, 200), (try f.http(a, "POST", "/v1/completions", null, "{\"prompt\":\"hi\"}")).status);
++    try t.expectEqual(false, f.observed_auto.?);
++    f.srv.markers = @import("reply_text.zig").ergo_markers;
++    f.srv.config.enable_thinking = true;
++    try t.expectEqual(@as(u16, 200), (try f.http(a, "POST", "/v1/chat/completions", null, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")).status);
++    try t.expectEqual(false, f.observed_auto.?);
++    try t.expectEqual(true, f.observed_draft.?);
++}
+--- a/zig/src/server/compact.zig
++++ b/zig/src/server/compact.zig
+@@ -281,6 +281,7 @@
+         break :blk out;
+     };
+     prepared.request.drafts = true; // the note stays a drafted generation when replies pass --no-drafts
++    prepared.request.ergo_auto_draft = false;
+     prepared.drafts = true;
+     const reply = try chat.generate(srv, cx, prepared, null, gone);
+     return .{ .text = reply.content, .tokens = reply.completion_tokens };
+--- a/zig/src/server/compact_test.zig
++++ b/zig/src/server/compact_test.zig
+@@ -132,6 +132,9 @@
+     prompts: std.ArrayList([]u8) = .empty,
+     opened: bool = false,
+     early: usize = 0,
++    first_auto: ?bool = null,
++    first_enabled: ?bool = null,
++    latest_auto: ?bool = null,
+     late: usize = 0,
+
+     pub fn engine(e: *Eng) api.Engine {
+@@ -145,6 +148,11 @@
+
+     fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
+         const e: *Eng = @ptrCast(@alignCast(ctx));
++        if (e.first_auto == null) {
++            e.first_auto = request.ergo_auto_draft;
++            e.first_enabled = request.drafts;
++        }
++        e.latest_auto = request.ergo_auto_draft;
+         const buf = gpa.alloc(u8, request.prompt.len) catch return error.Busy;
+         for (request.prompt, buf) |tok, *byte| byte.* = @intCast(tok);
+         e.prompts.append(gpa, buf) catch {};
+@@ -594,3 +602,25 @@
+     try std.testing.expect(eng.prompts.items.len >= 2);
+     try std.testing.expect(seenFrom(&eng, 0, "Rewrite the memory note"));
+ }
++
++test "Ergo auto respects explicit internal note drafting during compaction" {
++    for ([_]bool{ false, true }) |enabled| {
++        var eng: Eng = .{ .window = 2000 };
++        var text: Text = .{};
++        defer freePrompts(&eng);
++        const srv = try start(&eng, &text, .{ .fraction = 0.5 }, 8, null);
++        defer srv.deinit();
++        srv.markers = @import("reply_text.zig").ergo_markers;
++        srv.config.use_drafts = enabled;
++        var arena = std.heap.ArenaAllocator.init(gpa);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const msgs = [_]Value{ try userMsg(a, try pads(a, "BIG-", 1200)), try userMsg(a, "TAIL") };
++        var cx: errors.Cx = .{ .a = a };
++        const first = try go(srv, a, &msgs, 32, &cx);
++        try std.testing.expect(noteOf(first) != null and eng.prompts.items.len >= 2);
++        try std.testing.expect(eng.first_enabled.?);
++        try std.testing.expectEqual(false, eng.first_auto.?);
++        try std.testing.expectEqual(enabled, eng.latest_auto.?);
++    }
++}

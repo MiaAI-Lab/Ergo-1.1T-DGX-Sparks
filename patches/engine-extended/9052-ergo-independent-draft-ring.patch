@@ -1,0 +1,416 @@
+--- a/zig/src/families/ergo/engine.zig
++++ b/zig/src/families/ergo/engine.zig
+@@ -30,21 +30,45 @@
+     slots: usize,
+     snapshots: bool = false,
+     q5: bool = true,
++    reuse: bool = false,
++    hints: bool = false,
++    single: bool = false,
++    draft: bool = false,
++
++    pub fn matches(su: Setup, local: Setup) bool {
++        return std.meta.eql(su, local);
++    }
++
++    pub fn features(su: Setup) i64 {
++        return @as(i64, @intFromBool(su.reuse)) | (@as(i64, @intFromBool(su.hints)) << 1) |
++            (@as(i64, @intFromBool(su.single)) << 2) | (@as(i64, @intFromBool(su.draft)) << 3);
++    }
+ };
+
+-// v4 adds an allocation receipt before any reverse checkpoint replies.
+-const hello_version: i64 = 4;
+-
+-pub fn hello(su: Setup) [6]i64 {
+-    return .{ @backingInt(Op.hello), hello_version, @intCast(su.context), @intCast(su.slots), @intFromBool(su.snapshots), @intFromBool(su.q5) };
++pub fn compatibleDraft(dr: anytype) bool {
++    return dr.s8_kv and !dr.fp8_kv and dr.window == 65536 and dr.ring == 70656 and
++        dr.is_causal and dr.tap_shift == 0;
+ }
+
++// v5 checks the four prefix/draft settings before rank-local calibration.
++const hello_version: i64 = 5;
++
++pub fn hello(su: Setup) [7]i64 {
++    return .{ @backingInt(Op.hello), hello_version, @intCast(su.context), @intCast(su.slots), @intFromBool(su.snapshots), @intFromBool(su.q5), su.features() };
++}
++
+ pub fn setupOf(words: []const i64) !Setup {
+-    if (words.len != 6 or words[0] != @backingInt(Op.hello)) return error.NoHello;
++    if (words.len < 2 or words[0] != @backingInt(Op.hello)) return error.NoHello;
+     if (words[1] != hello_version) return error.OtherBuild;
++    if (words.len != 7 or words[6] < 0 or words[6] > 15) return error.BadPlanOp;
+     if (words[2] <= 0 or words[2] > std.math.maxInt(i32) - 128 or words[3] <= 0 or words[3] > 32 or
+         words[4] < 0 or words[4] > 1 or words[5] < 0 or words[5] > 1) return error.BadPlanOp;
+-    return .{ .context = @intCast(words[2]), .slots = @intCast(words[3]), .snapshots = words[4] == 1, .q5 = words[5] == 1 };
++    const su = Setup{
++        .context = @intCast(words[2]), .slots = @intCast(words[3]), .snapshots = words[4] == 1, .q5 = words[5] == 1,
++        .reuse = words[6] & 1 != 0, .hints = words[6] & 2 != 0, .single = words[6] & 4 != 0, .draft = words[6] & 8 != 0,
++    };
++    if (((su.snapshots or su.hints or su.single) and !su.reuse) or (su.single and su.draft)) return error.BadPlanOp;
++    return su;
+ }
+
+ pub const Engine = struct {
+@@ -100,8 +124,14 @@
+             e.model.dr = dr;
+         }
+         errdefer if (e.dr) |dr| dr.deinit();
++        if ((e.dr != null) != su.draft or (su.single and e.model.no_graph)) return error.InconsistentErgoFeatures;
++        if (su.reuse) {
++            if (e.dr) |dr| {
++                if (!compatibleDraft(dr)) return error.BadDraftSnapshotLayout;
++            }
++        }
+         if (su.snapshots) {
+-            if (world != 4 or e.dr != null or su.q5 != e.model.kv5) return error.BadSnapshotLayout;
++            if (world != 4 or su.q5 != e.model.kv5) return error.BadSnapshotLayout;
+             const cfg = e.w.cfg;
+             const layout = try snap.Layout.init(su.slots, cfg.localLayerCount(), e.w.view.n_kv_heads, cfg.head_dim, fwd.LOCAL_RING, cfg.local_window, su.q5);
+             // Host tickets start invalid. No bytes are read before a full successful save.
+@@ -131,7 +161,7 @@
+         return e;
+     }
+
+-    fn resolveDsparkDir(io: std.Io) ?[]const u8 {
++    pub fn resolveDsparkDir(io: std.Io) ?[]const u8 {
+         if (std.c.getenv("TF_ERGO_DSPARK_DIR")) |p| {
+             const s = std.mem.span(p);
+             if (s.len == 0 or std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off")) return null;
+--- a/zig/src/families/ergo/local_snapshot_test.zig
++++ b/zig/src/families/ergo/local_snapshot_test.zig
+@@ -145,3 +145,69 @@
+     Sim.replies[3][6] = -1;
+     try t.expectError(error.SnapshotPeerFailed, cmd.agree(Sim, &link, .ok));
+ }
++
++fn fourLayer(buf: []u8, q5: bool) Layer {
++    const k = @intFromPtr(buf.ptr);
++    const bytes = 4 * 4608 * 2 * @as(usize, if (q5) 80 else 128);
++    const scale = 4 * 4608 * 2 * @as(usize, if (q5) 8 else 4);
++    return .{ .ring = 4608, .cap = 4608, .kc = k, .ks = k + bytes, .vc = k + bytes + scale, .vs = k + 2 * bytes + scale };
++}
++
++fn verifyFour(live: []const u8, old: []const u8, layers: []const Layer, restored: [4]bool, ends: [4]usize, q5: bool) !void {
++    for (layers) |l| {
++        if (l.ring == 0) continue;
++        for ([_]u64{ l.kc, l.ks, l.vc, l.vs }, 0..) |ptr, i| {
++            const stride = 2 * @as(usize, if (i % 2 == 0) (if (q5) 80 else 128) else (if (q5) 8 else 4));
++            for (0..4 * 4608) |pos| {
++                const slot = pos / 4608;
++                const start = ptr - @intFromPtr(live.ptr) + pos * stride;
++                const dist = (ends[slot] - 1 + 4608 - pos % 4608) % 4608;
++                const row = live[start..][0..stride];
++                if (restored[slot] and dist < 513) {
++                    if (!std.mem.eql(u8, row, old[start..][0..stride])) return error.IncorrectRestore;
++                } else if (std.mem.indexOfNone(u8, row, &.{0xd2}) != null) return error.NeighborModified;
++            }
++        }
++    }
++}
++
++test "four independent physical slots retain only 513 rows across wrap and out of order restores" {
++    const ends = [4]usize{ 513, 4608, 4613, 132477 };
++    for ([_]bool{ false, true }) |q5| {
++        const full = try snap.Layout.init(4, 48, 2, 128, 4608, 512, q5);
++        try t.expectEqual(@as(usize, if (q5) 34670592 else 52005888), full.bytes());
++        const cfg = try snap.Layout.init(4, 2, 2, 128, 4608, 512, q5);
++        const size = 4 * 4608 * 4 * @as(usize, if (q5) 88 else 132);
++        const live = try t.allocator.alloc(u8, size * 2);
++        defer t.allocator.free(live);
++        for (live, 0..) |*b, i| b.* = @truncate((i * 13) ^ (i >> 10) ^ (i >> 17));
++        const old = try t.allocator.dupe(u8, live);
++        defer t.allocator.free(old);
++        const store = try t.allocator.alloc(u8, cfg.bytes());
++        defer t.allocator.free(store);
++        const layers = [_]Layer{ fourLayer(live, q5), global, fourLayer(live[size..], q5) };
++        var bank = snap.Bank{ .layout = cfg, .base = @intFromPtr(store.ptr) };
++        var io = Cpu{};
++        var keys: [4]snap.Key = undefined;
++        var restored: [4]bool = @splat(false);
++        for (&keys, ends, 0..) |*key, end, index| {
++            key.* = .{ .slot = @intCast(index), .end = end, .serial = index + 11 };
++            try t.expect(try bank.transfer(&io, &layers, .save, key.*));
++        }
++        @memset(live, 0xd2);
++        for ([_]usize{ 3, 1, 0, 2 }) |i| {
++            var wrong = keys[i];
++            wrong.serial += 1;
++            try t.expect(!try bank.transfer(&io, &layers, .restore, wrong));
++            try t.expect(try bank.transfer(&io, &layers, .restore, keys[i]));
++            restored[i] = true;
++            try verifyFour(live, old, &layers, restored, ends, q5);
++            try t.expect(!try bank.transfer(&io, &layers, .restore, keys[i]));
++        }
++        try t.expectEqual(8, io.syncs);
++        for (keys) |key| try t.expect(try bank.transfer(&io, &layers, .save, key));
++        io.fail = io.count + 2;
++        try t.expectError(error.Copy, bank.transfer(&io, &layers, .restore, keys[2]));
++        for (keys, 0..) |key, i| try t.expectEqual(i != 2, try bank.transfer(&io, &layers, .restore, key));
++    }
++}
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -342,7 +342,7 @@
+     const structured_hint = withHint(structured_table);
+
+     pub fn backend(l: *Lanes) be.Backend {
+-        const hint = l.prefixes.enabled and l.e.dr == null and
++        const hint = l.prefixes.enabled and
+             std.mem.eql(u8, envGet("TF_ERGO_PREFIX_HINT") orelse "", "1");
+         const plain = if (hint) &plain_hint else &plain_table;
+         const structured = if (hint) &structured_hint else &structured_table;
+@@ -985,7 +985,7 @@
+             l.publishPrefix();
+             s.cached = @intCast(hit.at);
+             s.fill_at.store(s.cached, .monotonic);
+-            gop.value_ptr.* = .{ .slot = hit.slot, .filled = hit.at, .progress = .{ .highest = hit.highest } };
++            gop.value_ptr.* = .{ .slot = hit.slot, .filled = hit.at, .progress = .{ .highest = hit.highest, .draft_highest = hit.draft_highest } };
+         }
+         gop.value_ptr.nheld = 0;
+         return gop.value_ptr;
+@@ -2317,14 +2317,21 @@
+     const snapshots = std.mem.eql(u8, envGet("TF_ERGO_PREFIX_SNAPSHOT") orelse "", "1");
+     const q5 = envBoolDefault("TF_ERGO_KV5", true);
+     if (snapshots and !std.mem.eql(u8, envGet("TF_ERGO_PREFIX_REUSE") orelse "", "1")) return error.SnapshotNeedsPrefix;
+-    var su: engine.Setup = .{ .context = o.context, .slots = o.lanes, .snapshots = snapshots, .q5 = q5 };
++    const expected = engine.Setup{
++        .context = o.context, .slots = o.lanes, .snapshots = snapshots, .q5 = q5,
++        .reuse = std.mem.eql(u8, envGet("TF_ERGO_PREFIX_REUSE") orelse "", "1"),
++        .hints = std.mem.eql(u8, envGet("TF_ERGO_PREFIX_HINT") orelse "", "1"),
++        .single = std.mem.eql(u8, envGet("TF_ERGO_PREFIX_SINGLE") orelse "", "1"),
++        .draft = Engine.resolveDsparkDir(io) != null,
++    };
++    var su = try engine.setupOf(&engine.hello(expected));
+     if (tc.rank == 0) {
+         try session.plan.send(&engine.hello(su));
+     } else {
+         var hbuf: [16]i64 = undefined;
+         const words = try session.plan.recv(&hbuf);
+         su = try engine.setupOf(words);
+-        if (su.snapshots != snapshots or su.q5 != q5) return error.InconsistentErgoRanks;
++        if (!su.matches(expected)) return error.InconsistentErgoRanks;
+     }
+
+     const e = try Engine.init(gpa, io, ctx.d, dir, su, session);
+@@ -2342,10 +2349,9 @@
+             .e = e,
+             .free = if (su.slots == 32) ~@as(u32, 0) else (@as(u32, 1) << @intCast(su.slots)) - 1,
+             .structured = std.mem.eql(u8, envGet("TF_ERGO_STRUCTURED") orelse "", "1"),
+-            .single_replay = e.dr == null and !e.model.no_graph and
+-                std.mem.eql(u8, envGet("TF_ERGO_PREFIX_SINGLE") orelse "", "1"),
++            .single_replay = su.single,
+             .prefixes = .{
+-                .enabled = std.mem.eql(u8, envGet("TF_ERGO_PREFIX_REUSE") orelse "", "1"),
++                .enabled = su.reuse,
+                 .snapshots = e.checkpoints != null,
+                 .local_ring = fwd.LOCAL_RING,
+                 .local_window = e.w.cfg.local_window,
+@@ -2429,6 +2435,12 @@
+     }
+     // Complete the startup-only reverse frame before any snapshot receipt.
+     try e.rankCensus();
++    if (tc.rank == 0) {
++        std.log.info("ergo tp4 v5 reuse={d} snapshot={d} hint={d} single={d} draft={d} confirmed", .{
++            @intFromBool(own.l.prefixes.enabled), @intFromBool(own.l.prefixes.snapshots),
++            @intFromBool(own.l.backend().vtable.prefix_hint != null), @intFromBool(own.l.single_replay), @intFromBool(own.e.dr != null),
++        });
++    }
+
+     return .{
+         .backend = own.l.backend(),
+--- a/zig/src/families/ergo/rank_report.zig
++++ b/zig/src/families/ergo/rank_report.zig
+@@ -24,9 +24,16 @@
+     draft_bytes: u64,
+
+     fn valid(a: Allocation) bool {
++        if (a.checkpoint_bytes != 0 and a.draft_bytes != 0) {
++            // Only the target has a backup. Require the pinned rotS8 draft
++            // topology and the actual local-layer layout on every peer.
++            if (a.heads != 2 or a.layers != 64 or a.context < 65536 or a.slots > 32) return false;
++            const layout = snap.Layout.init(a.slots, 48, 2, 128, snap.ring, snap.window, a.q5) catch return false;
++            const draft_bytes = @as(u64, a.slots) * 5 * 70656 * 2 * 2 * (128 + 4);
++            if (layout.bytes() != a.checkpoint_bytes or draft_bytes != a.draft_bytes) return false;
++        }
+         return a.heads > 0 and a.slots > 0 and a.slots <= 32 and a.layers > 0 and
+-            a.context > 0 and a.physical >= a.context and a.kv_bytes != 0 and
+-            (a.checkpoint_bytes == 0 or a.draft_bytes == 0);
++            a.context > 0 and a.physical >= a.context and a.kv_bytes != 0;
+     }
+ };
+
+--- a/zig/src/families/ergo/rank_report_test.zig
++++ b/zig/src/families/ergo/rank_report_test.zig
+@@ -197,12 +197,69 @@
+     for (c.read().?) |r| try t.expectEqual(0, r.saved);
+ }
+
+-test "v4 startup rejects peers without the reverse census" {
++test "v5 startup rejects older protocols, draft/single conflicts and unknown modes" {
+     const engine = @import("engine.zig");
+-    const config = engine.Setup{ .context = 262144, .slots = 2, .snapshots = true, .q5 = false };
++    const config = engine.Setup{ .context = 262144, .slots = 2, .snapshots = true, .q5 = false, .reuse = true, .hints = true, .draft = true };
+     var hello = engine.hello(config);
+-    try t.expectEqual(4, hello[1]);
++    try t.expectEqual(5, hello[1]);
+     try t.expectEqual(config, try engine.setupOf(&hello));
+-    hello[1] = 3;
++    hello[6] = 0;
++    try t.expectError(error.BadPlanOp, engine.setupOf(&hello));
++    hello[6] = 15;
++    try t.expectError(error.BadPlanOp, engine.setupOf(&hello));
++    hello[6] = 16;
++    try t.expectError(error.BadPlanOp, engine.setupOf(&hello));
++    hello[1] = 4;
+     try t.expectError(error.OtherBuild, engine.setupOf(&hello));
+ }
++
++test "TP4 combined draft ring and target rollback agree in bytes and protocol" {
++    var current = fp8;
++    current.slots = 4;
++    current.kv_bytes *= 2;
++    current.checkpoint_bytes *= 2;
++    current.draft_bytes = 746127360;
++    var pipes: [4]Pipe = @splat(.{});
++    var link = try prepare(&pipes, current);
++    var leader = rr.Census{};
++    try leader.exchange(Pipe, &link, current);
++    for (leader.read().?) |r| {
++        try t.expectEqual(52005888, r.checkpoint_bytes);
++        try t.expectEqual(746127360, r.draft_bytes);
++    }
++    var invalid = current;
++    invalid.draft_bytes -= 1;
++    var skew = rr.Census{};
++    try t.expectError(error.BadRankReport, skew.exchange(Pipe, &link, invalid));
++    invalid = current;
++    invalid.checkpoint_bytes -= 1;
++    var bad = rr.Census{};
++    try t.expectError(error.BadRankReport, bad.exchange(Pipe, &link, invalid));
++}
++
++test "rank rejects different lane counts, draft config and local precision before serving" {
++    const engine = @import("engine.zig");
++    const base = engine.Setup{ .context = 262144, .slots = 4, .reuse = true, .draft = true, .snapshots = true };
++    try t.expect(base.matches(base));
++    for (0..8) |i| {
++        var other = base;
++        switch (i) {
++            0 => other.slots = 2,
++            1 => other.context *= 2,
++            2 => other.snapshots = false,
++            3 => other.q5 = false,
++            4 => other.reuse = false,
++            5 => other.hints = true,
++            6 => other.single = true,
++            7 => other.draft = false,
++            else => unreachable,
++        }
++        try t.expect(!base.matches(other));
++    }
++    for (0..6) |i| {
++        const dr = .{ .s8_kv = i != 1, .fp8_kv = i == 2, .is_causal = i != 3,
++            .tap_shift = @as(i32, @intFromBool(i == 4)), .window = @as(usize, 65536),
++            .ring = @as(usize, 70656) + @as(usize, @intFromBool(i == 5)) };
++        try t.expectEqual(i == 0, engine.compatibleDraft(dr));
++    }
++}
+--- a/zig/src/families/ergo/slot_prefix.zig
++++ b/zig/src/families/ergo/slot_prefix.zig
+@@ -6,16 +6,18 @@
+ pub const Progress = struct {
+     serial: u64 = 0,
+     confirmed: usize = 0,
+-    highest: usize = 0, // exclusive, includes speculative writes across reuses
++    highest: usize = 0, // exclusive, target rows across reuses
++    draft_highest: usize = 0, // independent drafter ring, never restored
+
+     pub fn verified(p: *Progress, base: usize, rows: usize) void {
+         // The preceding path has been compacted. The current tree hasn't.
+         p.confirmed = base;
++        p.highest = @max(p.highest, base + rows);
+         p.drafted(base, rows);
+     }
+
+     pub fn drafted(p: *Progress, base: usize, rows: usize) void {
+-        p.highest = @max(p.highest, base + rows);
++        p.draft_highest = @max(p.draft_highest, base + rows);
+     }
+ };
+
+@@ -23,6 +25,7 @@
+     ids: []u32 = &.{},
+     prompt_len: usize = 0,
+     highest: usize = 0,
++    draft_highest: usize = 0,
+     serial: u64 = 0,
+     stamp: u64 = 0,
+
+@@ -35,7 +38,7 @@
+     }
+ };
+
+-pub const Hit = struct { slot: u32, at: usize = 0, highest: usize = 0, restore_end: usize = 0, serial: u64 = 0, miss: enum { empty, mismatch, ring, excluded } = .empty };
++pub const Hit = struct { slot: u32, at: usize = 0, highest: usize = 0, draft_highest: usize = 0, restore_end: usize = 0, serial: u64 = 0, miss: enum { empty, mismatch, ring, excluded } = .empty };
+
+ pub fn eligible(s: anytype) bool {
+     return !s.scoped and s.key.len == 0 and s.cache_salt == null and
+@@ -128,7 +131,7 @@
+         }
+         while (at < end and entry.ids[at] == ids[at]) : (at += 1) {}
+         if (!intact(entry.highest, at, c.local_ring, c.local_window) or
+-            !intact(entry.highest, at, c.draft_ring, c.draft_window))
++            !intact(@max(entry.highest, entry.draft_highest), at, c.draft_ring, c.draft_window))
+         {
+             // Keep the verified common length, even when the live ring cannot
+             // serve it. The checkpoint decision needs the same proof.
+@@ -141,21 +144,26 @@
+         const e = &c.entries[slot];
+         var ring_miss = false;
+         const at = c.match(e, ids, &ring_miss);
+-        if (!ring_miss and at != 0) return .{ .slot = slot, .at = at, .highest = e.highest };
++        if (!ring_miss and at != 0) return .{ .slot = slot, .at = at, .highest = e.highest, .draft_highest = e.draft_highest };
+         const miss = Hit{ .slot = slot };
+         if (!ring_miss) return miss;
+         blocked.* = true;
+-        if (!c.snapshots or e.serial == 0 or c.draft_ring != 0 or c.draft_window != 0 or c.local_ring <= c.local_window) return miss;
++        if (!c.snapshots or e.serial == 0 or c.local_ring <= c.local_window) return miss;
+         const end = e.prompt_len;
+         if (end <= c.local_window or ids.len < end) return miss;
+         // An identical prompt needs fresh final logits. When the suffix
+         // changed at that row, all earlier global KV must still match too.
+         if (at < end - 1) return miss;
+-        const full = at >= end;
++        const replay = if (at >= end) end else end - 1;
++        // DSpark has its own, much larger, physical ring. A target-only
++        // checkpoint cannot repair that ring. Check the actual REWIND point,
++        // not the potentially longer common prefix before rewind.
++        const draft_highest = @max(e.highest, e.draft_highest);
++        if (!intact(draft_highest, replay, c.draft_ring, c.draft_window)) return miss;
+         // Only [end-window-1,end) is known good. The virtual high-water
+         // mark keeps intact() from resurrecting overwritten older history
+         // on later claims, even after a short intervening generation.
+-        return .{ .slot = slot, .at = if (full) end else end - 1, .highest = end + c.local_ring - c.local_window - 1, .restore_end = end, .serial = e.serial };
++        return .{ .slot = slot, .at = replay, .draft_highest = draft_highest, .highest = end + c.local_ring - c.local_window - 1, .restore_end = end, .serial = e.serial };
+     }
+
+     // No mutation or accounting until the dispatcher actually takes a slot.
+@@ -196,7 +204,7 @@
+         };
+         const stamp = e.stamp;
+         e.clear(a);
+-        e.* = .{ .ids = old, .prompt_len = old.len, .highest = h.highest, .stamp = stamp };
++        e.* = .{ .ids = old, .prompt_len = old.len, .highest = h.highest, .draft_highest = h.draft_highest, .stamp = stamp };
+     }
+
+     pub fn commit(c: *Cache, a: Allocator, h: Hit, n: usize, restored: bool) Hit {
+@@ -241,6 +249,6 @@
+             return;
+         };
+         c.tick += 1;
+-        c.entries[slot] = .{ .ids = ids, .prompt_len = filled, .highest = p.highest, .stamp = c.tick, .serial = p.serial };
++        c.entries[slot] = .{ .ids = ids, .prompt_len = filled, .highest = p.highest, .draft_highest = p.draft_highest, .stamp = c.tick, .serial = p.serial };
+     }
+ };
