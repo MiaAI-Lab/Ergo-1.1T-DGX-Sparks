@@ -11,8 +11,10 @@ done
 bash -c "source '$REPO_ROOT/scripts/config.sh'; test \"\$TP\" = 4; test \"\$KV\" = fp8; test \"\$TF_ERGO_KV5\" = 1; test \"\$PARALLEL\" = 4; test \"\$PREFILL_SHARE\" = 0.68; test \"\$ERGO_MCG\" = 0; test \"\$ERGO_CODEBOOK\" = mul1; test \"\$MODEL_DIR\" = \"\$HOME/models/hf/Ergo-1.1T-EXL3-2.5bpw-mul1\"; test \"\$DSPARK_DIR\" = \"\$HOME/models/hf/Ergo-dspark\"; test \"\$DSPARK_HF_REPO\" = Amazon-FMR/Ergo-dspark; test \"\$CONTEXT\" = 524288"
 bash -c "ERGO_MCG=1 source '$REPO_ROOT/scripts/config.sh'; test \"\$ERGO_MCG\" = 1; test \"\$ERGO_CODEBOOK\" = mcg; test \"\$TF_ERGO_KV5\" = 0; test \"\$MODEL_DIR\" = \"\$HOME/models/hf/Ergo-1.1T-EXL3-2.5bpw\""
 
-# Verify memavail.sh runs standalone
-"$REPO_ROOT/scripts/memavail.sh" >/dev/null
+# memavail.sh reads Linux procfs. The other checks also run on macOS.
+if [[ $(uname -s) == Linux ]]; then
+  "$REPO_ROOT/scripts/memavail.sh" >/dev/null
+fi
 
 # Verify mul1 and mcg produce distinct image hashes
 h_mul1=$(bash -c "source '$REPO_ROOT/scripts/config.sh'; source '$REPO_ROOT/scripts/nodes.sh'; compute_patches_hash")
@@ -39,5 +41,7 @@ check_patch_dir() {
 n_base=$(check_patch_dir "$REPO_ROOT/patches/engine")
 n_mul1=$(check_patch_dir "$REPO_ROOT/patches/engine-mul1")
 
+n_extended=$(check_patch_dir "$REPO_ROOT/patches/engine-extended")
+bash "$REPO_ROOT/scripts/tests/extended/profile.sh"
 test -s "$REPO_ROOT/templates/ergo.jinja"
-echo "All Ergo TP4 recipe checks passed (${n_base} base engine patches + ${n_mul1} mul1 patches; mul1=${h_mul1}, mcg=${h_mcg})."
+echo "All Ergo TP4 recipe checks passed (${n_base} base engine patches + ${n_mul1} mul1 patches + ${n_extended} optional patches; mul1=${h_mul1}, mcg=${h_mcg})."

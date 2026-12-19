@@ -1,0 +1,37 @@
+const std = @import("std");
+const MARKOV_RANK = 256;
+fn radius(am: f32, bf_all: []const u16) f32 {
+    const base = 0;
+    //DSROW
+    return @sqrt(n2) * 1.0005 * 1.0001 + 1e-4;
+}
+fn norm(amax: f32, s_src: []const u16) f32 {
+    const ncols = MARKOV_RANK;
+    const base = 0;
+    const r = 0;
+    var s_sc: [1]f32 = undefined;
+    var s_dst: [ncols]i8 = undefined;
+    //ROW
+    var s2: f32 = 0;
+    for (s_dst) |x| {
+        const q: f32 = @floatFromInt(x);
+        s2 += q * q;
+    }
+    return @sqrt(s2) * s_sc[0];
+}
+test "the DSpark branch-and-bound radius must cover actual uploaded W2, including BF16 halfway cases" {
+    var missed: usize = 0;
+    for (128..256) |m| {
+        const am: f32 = @as(f32, @floatFromInt(m)) / 4096;
+        var row: [MARKOV_RANK]u16 = @splat(@intCast(@as(u32, @bitCast(am * 0.5)) >> 16));
+        row[0] = @intCast(@as(u32, @bitCast(am)) >> 16);
+        const estimate = radius(am, &row);
+        const actual = norm(am, &row);
+        if (estimate < actual) {
+            if (missed == 0) std.debug.print("m={d}, radius={d}, actual={d}\n", .{ m, estimate, actual });
+            missed += 1;
+        }
+    }
+    std.debug.print("underestimates={d}/128\n", .{missed});
+    try std.testing.expectEqual(@as(usize, 0), missed);
+}
