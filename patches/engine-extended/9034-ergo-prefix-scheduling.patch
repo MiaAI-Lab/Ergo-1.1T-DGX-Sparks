@@ -1,0 +1,629 @@
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -431,6 +431,8 @@
+         if (!r.promptOnly() and r.max_tokens == 0 and h.info_.warm_turns) return @import("lane_host_warm.zig").pass(h, job, began);
+         if (!r.promptOnly() and lone.fits(h, job)) return lone.run(h, job, began, false);
+         if (h.core.fills()) {
++            job.idle_hint = fill.prefixHint(h, job);
++            job.idle_rechecked = false;
+             h.filling.append(h.gpa, job.lending()) catch return h.drop(job, "out of memory"); // its kept state lent until its first call
+             return true;
+         }
+--- a/zig/src/core/lane_host_fill.zig
++++ b/zig/src/core/lane_host_fill.zig
+@@ -7,6 +7,30 @@
+ pub const decodeShare = @import("lane_host_decode_share.zig"); // --decode-share: the flag/env/default resolution and its tests
+
+ pub const preference_rounds = 8;
++
++/// Probe once per admission on the engine thread, outside the host lock.
++/// Repeated picks (including rounds paying down decode debt) only read this number.
++pub fn prefixHint(h: *const LaneHost, j: *const LaneHost.Job) u32 {
++    const b = &h.core.backend;
++    const probe = b.vtable.prefix_hint orelse return 0;
++    const s = &j.stream;
++    if (!b.vtable.reports_fill or s.prompt_len < 2 or s.cached != 0 or s.reuse_failed or
++        s.reuse.saved != null or s.reuse.at != 0 or j.request.scope != 0 or s.cache_salt != null or
++        s.key.len != 0 or s.memory_active or s.promptOnly()) return 0;
++    const n = probe(b.ptr, s);
++    // A physical-slot replay always reruns the last row.
++    return if (n < s.prompt_len) std.math.cast(u32, n) orelse 0 else 0;
++}
++
++/// A first call may have consumed another job's idle slot. Refresh positive
++/// predictions once for the other lane; under further contention assume cold.
++fn refreshHints(h: *const LaneHost) void {
++    for (h.filling.items) |j| {
++        if (j.fill_began or j.idle_hint == 0) continue;
++        j.idle_hint = if (j.idle_rechecked) 0 else prefixHint(h, j);
++        j.idle_rechecked = true;
++    }
++}
+
+ /// After eight skipped choices, oldest wait wins; each fill runs within eight plus the admitted lane count.
+ pub fn next(h: *const LaneHost) usize {
+@@ -46,7 +70,7 @@
+         @max(j.stream.cached, j.stream.fill_at.load(.monotonic))
+     else if (!j.fill_began and !j.stream.reuse_failed)
+         // an unstarted job's cache hit is known at admission; a rejected restore leaves the whole prompt
+-        @max(j.stream.cached, j.stream.reuse.at)
++        @max(j.stream.cached, j.stream.reuse.at, j.idle_hint)
+     else
+         j.stream.cached;
+     return j.stream.prompt_len -| completed;
+@@ -78,6 +102,10 @@
+     pub const max_tokens: u32 = 16384; // 2 x flashnext Metal's prompt step (PMAX 8192), the most one staggered call takes (a solo 14336-row prompt is one 2 x 7168 call)
+     pub const min_share = 0.01; // below it a step's debt is minutes of decoding, and is no share
+     pub const default_arm_rows: u64 = 32768; // an engine default's share and cap arm only past this many rows left to fill
++
++    fn forRows(s: *const Share, rows: u64) f64 {
++        return if (s.defaulted and rows < default_arm_rows) 1 else s.p;
++    }
+
+     pub fn fromEnv() Share {
+         const environment = @import("sys").environment;
+@@ -158,9 +186,10 @@
+             burst += 1;
+         }
+         const counted = budget > 0 and runnable(h) > 0; // a stream that opened earlier in this visit waits from here
+-        const rows = step(h, at);
+-        if (counted) used +|= rows;
++        const call = shortStep(h, at);
++        if (counted) used +|= call.rows;
+         between(h);
++        if (call.missed) return;
+     }
+     if (first != null or (budget > 0 and used >= budget)) return; // one long step a visit at most, as before
+     const at = pick(h, .long) orelse return;
+@@ -176,8 +205,9 @@
+             if (burst == h.info_.lanes and (runnable(h) > 0 or pick(h, .long) != null)) break;
+             burst += 1;
+         }
+-        _ = step(h, at);
++        const call = shortStep(h, at);
+         between(h);
++        if (call.missed) return;
+     }
+     if (!due(h)) return; // TENSORFOLD_PREFILL_SHARE's debt, per visit
+     const at = oldestLong(h) orelse return;
+@@ -203,9 +233,15 @@
+ }
+
+ /// Filling job `at`'s next prompt chunk: the other streams' rounds run between chunks, not after the prompt.
+-fn fillAt(h: *LaneHost, at: usize) void {
++fn fillAt(h: *LaneHost, at: usize, before: *u64) void {
+     const job = h.filling.items[at];
+     const first = !job.fill_began;
++    const settle = first and h.core.backend.vtable.prefix_hint != null and h.core.backend.vtable.reports_fill;
++    defer if (settle) refreshHints(h);
++    if (settle) {
++        job.idle_hint = 0;
++        before.* = 0; // no sample on cancellation, a retry or backend failure
++    }
+     // the trace's line, from what the job holds before the call can end it; written last, after any completion
+     var line: lane_trace.Event = if (h.trace) |t| .fill(t, job.id, job.seq, if (first) job.stream.cached else job.stream.fill_at.load(.monotonic)) else undefined;
+     defer if (h.trace) |t| t.end(&line);
+@@ -224,6 +260,12 @@
+         };
+         return;
+     };
++    // Capture the backend's actual claim before a terminal first call can
++    // release the job. The estimate never pays for compute or trains SRPT.
++    if (settle) {
++        before.* = job.stream.prompt_len -| job.stream.cached;
++        if (h.trace != null) line.rows_from = job.stream.cached;
++    }
+     // a backend restores a kept state in its pass's first call: the store gets it back now, not at the pass's end
+     if (first and restoreSettled(&job.stream)) job.reported();
+     if (job.refusesHandover()) { // #2349: before any round can send a token of the fresh prefill
+@@ -248,16 +290,44 @@
+
+ /// Fill `at`'s next call: the rows it advanced (all it had, if it left the list); no progress shown spends any budget.
+ pub fn step(h: *LaneHost, at: usize) u64 {
++    return advance(h, at).rows;
++}
++
++/// A prediction can fail during the real claim. If the pass is actually long,
++/// it already spent this visit's long step and owes the live decoders their turn.
++fn shortStep(h: *LaneHost, at: usize) struct { rows: u64, missed: bool } {
++    const job = h.filling.items[at];
++    const predicted = job.idle_hint > 0 and job.stream.prompt_len > Share.short_rows;
++    const timed = predicted and h.share.forRows(job.stream.prompt_len) < 1 and runnable(h) > 0;
++    // A failed claim can turn this into an asynchronous first long chunk.
++    // Tell the backend before launch so its tail isn't billed to decode.
++    if (predicted) job.stream.settle_step = timed;
++    const t0 = if (timed) std.Io.Clock.awake.now(h.io) else std.Io.Timestamp.zero;
++    const work = advance(h, at);
++    const missed = predicted and work.before > Share.short_rows;
++    if (missed and timed) {
++        h.share.steppedAt(@intCast(t0.durationTo(std.Io.Clock.awake.now(h.io)).toNanoseconds()), true, h.share.forRows(work.before));
++    }
++    return .{ .rows = work.rows, .missed = missed };
++}
++
++fn advance(h: *LaneHost, at: usize) struct { rows: u64, before: u64 } {
+     const job = h.filling.items[at];
+     job.reborrow(); // a first call's kept state borrowed again first: its rows are counted from what it resumes
+-    const before = remaining(h, job);
+-    fillAt(h, took(h, at));
++    var before = remaining(h, job);
++    fillAt(h, took(h, at), &before);
+     // the call can finish, cancel or requeue the job: it is read again only while it is still filling
+     const after = for (h.filling.items) |j| {
+         if (j == job) break remaining(h, j);
+     } else 0;
+     const advanced = before -| after;
+-    return if (advanced > 0) advanced else std.math.maxInt(u64);
++    return .{ .rows = if (advanced > 0) advanced else std.math.maxInt(u64), .before = before };
++}
++
++/// A hint may cross the threshold either way. Arm the timer for a possible cold
++/// claim, then bill only the actual remaining rows observed by advance().
++fn potentialShare(h: *const LaneHost, job: *const LaneHost.Job) f64 {
++    return h.share.forRows(if (job.idle_hint != 0) job.stream.prompt_len else remaining(h, job));
+ }
+
+ /// A long prompt's step, timed while its share owes decoders a part of it; its rows as `step` counts them.
+@@ -266,14 +336,14 @@
+     const decoding = runnable(h) > 0;
+     if (h.srpt.on) return srptStep(h, at, decoding);
+     // an engine default shares only while the prompt has the threshold's rows left; the flag shares every long prompt
+-    const p = if (h.share.defaulted and remaining(h, h.filling.items[at]) < Share.default_arm_rows) 1 else h.share.p;
++    const p = potentialShare(h, h.filling.items[at]);
+     // timed on the host, so a step owed to decoders ends on the GPU; at p = 1 none is owed, and no earlier mark stays
+     h.filling.items[at].stream.settle_step = decoding and p < 1;
+     if (p >= 1) return step(h, at);
+     const t0 = std.Io.Clock.awake.now(h.io);
+-    const rows = step(h, at);
+-    h.share.steppedAt(@intCast(t0.durationTo(std.Io.Clock.awake.now(h.io)).toNanoseconds()), decoding, p);
+-    return rows;
++    const work = advance(h, at);
++    h.share.steppedAt(@intCast(t0.durationTo(std.Io.Clock.awake.now(h.io)).toNanoseconds()), decoding, h.share.forRows(work.before));
++    return work.rows;
+ }
+
+ /// TENSORFOLD_PREFILL_ORDER=srpt: a step timed always, its share the floor when a reply has less work left.
+@@ -282,11 +352,12 @@
+     var buf: [64]i64 = undefined;
+     const left = @import("lane_host_srpt.zig").replyTokens(&h.srpt, h.core.live.items, &buf);
+     const first = h.srpt.decodeFirst(remaining(h, job), left) and h.srpt.lends(job.stream.prompt_len -| job.stream.cached, job.fill_lent_ns);
+-    const base = if (h.share.defaulted and remaining(h, job) < Share.default_arm_rows) 1 else h.share.p;
+-    const p = h.srpt.share(first, base, h.decode_cap and h.share.p >= 1);
+-    h.filling.items[at].stream.settle_step = decoding and p < 1;
++    const whole = h.decode_cap and h.share.p >= 1;
++    job.stream.settle_step = decoding and h.srpt.share(first, potentialShare(h, job), whole) < 1;
+     const t0 = std.Io.Clock.awake.now(h.io);
+-    const rows = step(h, at);
++    const work = advance(h, at);
++    const rows = work.rows;
++    const p = h.srpt.share(first, h.share.forRows(work.before), whole);
+     const ns: i64 = @intCast(t0.durationTo(std.Io.Clock.awake.now(h.io)).toNanoseconds());
+     // no progress shown is no sample; a backend that never reports shows a whole prompt at its last step
+     h.srpt.filled(if (rows == std.math.maxInt(u64) or !h.core.backend.vtable.reports_fill) 0 else rows, ns);
+@@ -297,7 +368,7 @@
+
+ /// A prompt whose whole pass is at most `short_rows` rows (a long prompt's last rows are not).
+ fn short(j: *const LaneHost.Job) bool {
+-    return j.stream.prompt_len -| j.stream.cached <= Share.short_rows;
++    return j.stream.prompt_len -| @max(j.stream.cached, j.idle_hint) <= Share.short_rows;
+ }
+
+ /// Only chunk-invariant backends can take a scheduler cut in place of their own.
+--- a/zig/src/core/lane_host_fill_test.zig
++++ b/zig/src/core/lane_host_fill_test.zig
+@@ -221,6 +221,7 @@
+ test {
+     _ = @import("lane_host_fill_aging_test.zig");
+     _ = @import("lane_host_fill_progress_test.zig");
++    _ = @import("lane_host_idle_hint_test.zig");
+     _ = @import("lane_host_progress_test.zig");
+     _ = @import("lane_host_share_test.zig");
+     _ = @import("lane_host_burst_test.zig");
+--- /dev/null
++++ b/zig/src/core/lane_host_idle_hint_test.zig
+@@ -0,0 +1,256 @@
++//! Simulate an idle slot whose actual prefix is decided only by the first backend call.
++const std = @import("std");
++const lanes = @import("lanes");
++const api = @import("engine_api.zig");
++const fill = @import("lane_host_fill.zig");
++const Host = api.LaneHost;
++const t = std.testing;
++const a = t.allocator;
++const ids: [4096]u32 = @splat(3);
++
++const Probe = struct {
++    prompt: []const u32 = &ids,
++    hint: usize = 4084,
++    actual: u32 = 4084,
++    chunks: usize = 1,
++    policy: fill.Share.Policy = .stock,
++    srpt: bool = false,
++    reports: bool = true,
++    cache_key: []const u32 = &.{},
++    probes: usize = 0,
++    settled_calls: usize = 0,
++    events: usize = 0,
++    first: api.Id = 0,
++    cached: u32 = 0,
++
++    fn of(ptr: *anyopaque) *Probe {
++        const fake: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
++        return @ptrCast(@alignCast(fake.prefill_hook_ctx.?));
++    }
++    fn estimate(ptr: *anyopaque, s: *const lanes.Stream) usize {
++        const p = of(ptr);
++        if (s.prompt().len != p.prompt.len) return 0;
++        p.probes += 1;
++        return p.hint;
++    }
++    fn prefill(ptr: *anyopaque, s: *lanes.Stream, cap: u32) !bool {
++        const fake: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
++        if (s.settle_step) of(ptr).settled_calls += 1;
++        const done = try fake.stepped().vtable.prefill_step.?(ptr, s, cap);
++        if (s.prompt_len == of(ptr).prompt.len) s.cached = of(ptr).actual;
++        return done;
++    }
++    fn event(ctx: *anyopaque, id: api.Id, e: *const api.Event) void {
++        const p: *Probe = @ptrCast(@alignCast(ctx));
++        if (e.* != .prefilled) return;
++        if (p.events == 0) p.first = id;
++        p.events += 1;
++        if (id == 2) p.cached = e.prefilled;
++    }
++};
++
++fn scenario(initial: Probe, comptime body: fn (*Host, *Probe) anyerror!void) !void {
++    var state = initial;
++    const probe = &state;
++    var cfg = try lanes.Config.init(a, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(a);
++    var fake: lanes.fake.Fake = .{ .gpa = a, .prefill_chunks = probe.chunks, .prefill_hook_ctx = probe };
++    defer fake.deinit();
++    var vt = fake.stepped().vtable.*;
++    vt.prefix_hint = Probe.estimate;
++    vt.reports_fill = probe.reports;
++    vt.prefill_step = Probe.prefill;
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(a, &cfg, .{ .ptr = &fake, .vtable = &vt }, clock.clock());
++    defer core.deinit();
++    var host = Host.init(a, t.io, &core, .{ .lanes = 3 });
++    const cold: api.Request = .{ .prompt = ids[0..64], .max_tokens = 32, .drafts = false };
++    const hot: api.Request = .{ .prompt = probe.prompt, .max_tokens = 1, .drafts = false, .cache_key = probe.cache_key };
++    defer {
++        @import("lane_host_end.zig").closeAll(&host);
++        host.stop();
++    }
++    try host.engine().submit(1, &cold, .{ .ctx = probe, .event = Probe.event });
++    try host.engine().submit(2, &hot, .{ .ctx = probe, .event = Probe.event });
++    while (host.admitOne()) {}
++    try t.expectEqual(2, host.filling.items.len);
++    try body(&host, probe);
++}
++
++test "prefill service: idle hint ranks the short tail without publishing a hit" {
++    try scenario(.{}, struct {
++        fn check(h: *Host, p: *Probe) !void {
++            for (0..3) |_| try t.expectEqual(1, fill.next(h));
++            try t.expectEqual(1, p.probes);
++            try t.expectEqual(0, p.events);
++            try t.expectEqual(0, h.filling.items[1].stream.cached);
++            try t.expectEqual(0, h.filling.items[1].stream.fill_at.load(.monotonic));
++            fill.run(h);
++            try t.expectEqual(2, p.first);
++            try t.expectEqual(4084, p.cached);
++            try t.expectEqual(2, p.events);
++            try t.expectEqual(1, p.probes);
++        }
++    }.check);
++}
++
++test "prefill service: idle first-step charge reflects the actual claim even at terminal removal" {
++    const Check = struct {
++        fn run(h: *Host, p: *Probe) !void {
++            const work: u64 = ids.len - p.actual;
++            try t.expectEqual(work, fill.step(h, 1));
++            try t.expectEqual(1, h.filling.items.len);
++            try t.expectEqual(p.actual, p.cached);
++            try t.expectEqual(p.actual, h.load.prefill_cache);
++            try t.expectEqual(work, h.load.prefill_compute);
++        }
++    };
++    for ([_]u32{ 0, 2049, 4084, 4095 }) |actual| try scenario(.{ .actual = actual }, Check.run);
++    try scenario(.{ .hint = 0 }, Check.run);
++}
++
++test "prefill service: idle prior estimate cannot disguise a long pass or double-charge the next chunk" {
++    try scenario(.{ .chunks = 2, .actual = 1024 }, struct {
++        fn check(h: *Host, p: *Probe) !void {
++            try t.expectEqual(1024, fill.step(h, 1));
++            try t.expectEqual(2048, fill.step(h, 1));
++            try t.expectEqual(1024, p.cached);
++            try t.expectEqual(1, p.probes);
++        }
++    }.check);
++}
++
++test "prefill service: idle invalid hint and silent backend stay on the cold schedule" {
++    const Check = struct {
++        fn run(h: *Host, p: *Probe) !void {
++            try t.expectEqual(0, fill.next(h));
++            try t.expectEqual(@as(usize, @intFromBool(p.reports)), p.probes);
++            try t.expectEqual(0, h.filling.items[1].stream.cached);
++        }
++    };
++    for ([_]usize{ ids.len, ids.len + 1, std.math.maxInt(usize) }) |bad| try scenario(.{ .hint = bad }, Check.run);
++    try scenario(.{ .reports = false }, Check.run);
++}
++
++test "prefill service: idle competing claim invalidates stale priority and leaves a real second hit short" {
++    for ([_]u32{ 0, 4084 }) |hit| try scenario(.{ .actual = hit }, struct {
++        fn check(h: *Host, p: *Probe) !void {
++            p.hint = p.actual; // acquiring the other lane may consume the only matching entry
++            try t.expectEqual(64, fill.step(h, 0));
++            try t.expectEqual(1, fill.runnable(h));
++            h.share.debt_ns = 1000;
++            fill.run(h);
++            if (p.actual == 0) {
++                try t.expectEqual(1, p.events);
++                try t.expectEqual(1, h.filling.items.len);
++                for (0..20) |_| fill.run(h);
++                h.share.debt_ns = 0;
++                fill.run(h);
++            }
++            try t.expectEqual(2, p.events);
++            try t.expectEqual(p.actual, p.cached);
++            try t.expectEqual(2, p.probes);
++        }
++    }.check);
++}
++
++test "prefill service: idle predictions preserve aging and exclude keyed prompts" {
++    try scenario(.{}, struct {
++        fn check(h: *Host, p: *Probe) !void {
++            for (0..fill.preference_rounds) |_| try t.expectEqual(1, fill.next(h));
++            try t.expectEqual(0, fill.next(h));
++            try t.expectEqual(1, p.probes);
++        }
++    }.check);
++    try scenario(.{ .cache_key = &.{32} }, struct {
++        fn check(h: *Host, p: *Probe) !void {
++            try t.expectEqual(0, fill.next(h));
++            try t.expectEqual(0, p.probes);
++        }
++    }.check);
++}
++
++test "prefill service: idle failed prediction cannot spend a second long chunk ahead of a decoder" {
++    for ([_]fill.Share.Policy{ .stock, .fcfs }) |policy| try scenario(.{ .policy = policy, .chunks = 4, .actual = 0 }, struct {
++        fn check(h: *Host, p: *Probe) !void {
++            for (0..4) |_| _ = fill.step(h, 0);
++            try t.expectEqual(1, fill.runnable(h));
++            h.share = .{ .p = 0.5, .policy = p.policy };
++            fill.run(h);
++            try t.expectEqual(1024, h.filling.items[0].stream.fill_at.load(.monotonic));
++            try t.expectEqual(1024 + 64, h.load.prefill_compute);
++            try t.expectEqual(0, h.load.prefill_cache);
++            try t.expectEqual(2, p.probes);
++            try t.expectEqual(1, p.settled_calls);
++            try t.expect(h.share.debt_ns > 0);
++        }
++    }.check);
++}
++
++test "prefill service: a missed short prediction below the default threshold does not force a GPU wait" {
++    try scenario(.{ .chunks = 4, .actual = 0 }, struct {
++        fn check(h: *Host, p: *Probe) !void {
++            for (0..4) |_| _ = fill.step(h, 0);
++            h.share = .{ .p = 0.75, .defaulted = true };
++            fill.run(h);
++            try t.expectEqual(0, p.settled_calls);
++            try t.expectEqual(0, h.share.debt_ns);
++        }
++    }.check);
++}
++
++test "prefill service: the real claim decides whether a long prediction owes the default decode share" {
++    const big: [33792]u32 = @splat(3);
++    for ([_]bool{ false, true }) |srpt| {
++        for ([_]bool{ false, true }) |miss| {
++            const Check = struct {
++                fn run(h: *Host, p: *Probe) !void {
++                    _ = fill.step(h, 0);
++                    h.share = .{ .p = 0.75, .defaulted = true };
++                    h.srpt.on = p.srpt;
++                    fill.run(h);
++                    try t.expectEqual(1, p.settled_calls);
++                    try t.expectEqual(p.actual == 0, h.share.debt_ns > 0);
++                }
++            };
++            try scenario(.{
++                .prompt = &big,
++                .srpt = srpt,
++                .hint = if (miss) 32768 else 4,
++                .actual = if (miss) 0 else 32768,
++            }, Check.run);
++        }
++    }
++}
++
++test "prefill service: idle cancellation before first call credits no rows" {
++    try scenario(.{}, struct {
++        fn check(h: *Host, p: *Probe) !void {
++            h.engine().cancel(2);
++            try t.expectEqual(std.math.maxInt(u64), fill.step(h, 1));
++            try t.expectEqual(1, h.filling.items.len);
++            try t.expectEqual(0, p.cached);
++            try t.expectEqual(0, h.load.prefill_cache);
++            try t.expectEqual(0, h.load.prefill_compute);
++        }
++    }.check);
++}
++
++test "prefill service: idle scans are bounded even when several claims collide" {
++    try scenario(.{}, struct {
++        fn check(h: *Host, p: *Probe) !void {
++            const another: api.Request = .{ .prompt = ids[0..32], .max_tokens = 1, .drafts = false };
++            try h.engine().submit(3, &another, .{ .ctx = p, .event = Probe.event });
++            try t.expect(h.admitOne());
++            try t.expectEqual(64, fill.step(h, 0));
++            try t.expectEqual(2, p.probes);
++            try t.expectEqual(32, fill.step(h, 1));
++            h.share.debt_ns = 1000;
++            fill.run(h);
++            try t.expectEqual(1, h.filling.items.len);
++            try t.expectEqual(2, p.probes);
++            try t.expectEqual(12, fill.step(h, 0));
++            try t.expectEqual(4084, p.cached);
++        }
++    }.check);
++}
+--- a/zig/src/core/lane_job.zig
++++ b/zig/src/core/lane_job.zig
+@@ -23,6 +23,8 @@
+     started: bool = false,
+     prefill_sent: bool = false, // a lone driver's prefilled event went out
+     fill_began: bool = false, // its first prompt chunk ran
++    idle_hint: u32 = 0, // scheduling only, never a credited cache hit
++    idle_rechecked: bool = false, // one refresh at most after a competing claim
+     progress_rows: u32 = 0, // the most prompt rows a progress event has shown (return_progress requests)
+     submitted: i96 = 0,
+     admitted_ns: ?i96 = null, // first admission only, retained if a background pass later yields
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -118,6 +118,10 @@
+         prefill: *const fn (ptr: *anyopaque, s: *Stream) anyerror!void,
+         /// One prompt-pass chunk of at most `max_rows` rows when capped (0: uncapped); null: the pass runs whole.
+         prefill_step: ?*const fn (ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool = null,
++        /// Optional engine-thread estimate for scheduling a new fill. No reservation,
++        /// state change or statistics. The first real chunk must recheck the hit
++        /// and publish only the actual offset via cached and fill_at.
++        prefix_hint: ?*const fn (ptr: *anyopaque, s: *const Stream) usize = null,
+         /// Keep a cancelled partial prompt before release, between prefill_step calls; no prompt work may run.
+         cancel_prefill: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
+         /// Several prompts in one pass, each as after `prefill`; false or an error leaves none prefilled.
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -301,14 +301,34 @@
+         break :blk table;
+     };
+
++    fn prefixHint(p: *anyopaque, s: *const lanes.Stream) usize {
++        const l = of(p);
++        if (l.free == 0 or !l.prefixes.enabled or l.failed.load(.acquire)) return 0;
++        const ids = s.prompt();
++        if (ids.len < 2 or ids.len + s.max_new > l.e.context) return 0;
++        return l.prefixes.pick(l.free, s, ids).at;
++    }
++
++    fn withHint(base: be.Backend.VTable) be.Backend.VTable {
++        var table = base;
++        table.prefix_hint = prefixHint;
++        return table;
++    }
++    const plain_hint = withHint(plain_table);
++    const structured_hint = withHint(structured_table);
++
+     pub fn backend(l: *Lanes) be.Backend {
++        const hint = l.prefixes.enabled and l.e.dr == null and
++            std.mem.eql(u8, envGet("TF_ERGO_PREFIX_HINT") orelse "", "1");
++        const plain = if (hint) &plain_hint else &plain_table;
++        const structured = if (hint) &structured_hint else &structured_table;
+         return .{
+             .ptr = l,
+             .idle_flush = if (l.prefixes.enabled) .{ .ctx = l, .run = flushPrefix } else null,
+             .first_before_draft = true,
+             .lazy_tree = true,
+             .isolate_grammar_errors = l.structured,
+-            .vtable = if (l.structured) &structured_table else &plain_table,
++            .vtable = if (l.structured) structured else plain,
+         };
+     }
+
+@@ -955,6 +975,14 @@
+             l.poison(err);
+             return err;
+         };
++        // A pinned non-terminal chunk can still be running when promptChunk
++        // returns. Only a timed share needs its cost settled before reporting.
++        if (!last and s.settle_step and l.e.model.h_pf_stage != null) {
++            l.e.s.synchronize() catch |err| {
++                l.poison(err);
++                return err;
++            };
++        }
+         lane.progress.verified(at + n, 0);
+         if (last and !masked) {
+             const tok: u32 = if (greedy) @intCast(l.e.ids[0]) else l.e.sampled[0];
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -148,7 +148,17 @@
+     /// The family's backend, each call made with the context current on the calling thread.
+     fn backend(h: *Host) lanes.backend.Backend {
+         h.vtable = lane_backend.vtable(Host, h.inner.vtable.*);
+-        return .{ .ptr = h, .round_observer = h.inner.round_observer, .vtable = &h.vtable, .first_before_draft = h.inner.first_before_draft, .penalties = h.inner.penalties, .chunk_invariant = h.inner.chunk_invariant, .warm_images = h.inner.warm_images, .lazy_tree = h.inner.lazy_tree };
++        return .{
++            .ptr = h,
++            .round_observer = h.inner.round_observer,
++            .vtable = &h.vtable,
++            .first_before_draft = h.inner.first_before_draft,
++            .penalties = h.inner.penalties,
++            .chunk_invariant = h.inner.chunk_invariant,
++            .warm_images = h.inner.warm_images,
++            .lazy_tree = h.inner.lazy_tree,
++            .isolate_grammar_errors = h.inner.isolate_grammar_errors,
++        };
+     }
+ };
+ pub const refusals = @import("cuda_refusal.zig");
+@@ -550,6 +560,35 @@
+     try @import("cuda_health_test.zig").check(Host, Host.readiness, Host.serve);
+ }
+
++test "family readiness reaches the lane scheduler with its own idle hint and grammar isolation" {
++    const Probe = struct {
++        var expected: *anyopaque = undefined;
++        fn hint(ctx: *anyopaque, s: *const lanes.Stream) usize {
++            if (ctx != expected) return 0;
++            return s.prompt().len -| 1;
++        }
++    };
++    const a = std.testing.allocator;
++    var target: lanes.fake.Fake = .{ .gpa = a, .prefill_chunks = 3 };
++    defer target.deinit();
++    var request = try lanes.Stream.init(a, .{ .id = "probe", .prompt = &.{ 8, 9, 10 }, .max_new = 1 });
++    defer request.deinit(a);
++    var h: Host = undefined;
++    h.gpu = null;
++    h.inner = target.stepped();
++    try std.testing.expect(h.backend().vtable.prefix_hint == null);
++    try std.testing.expect(!h.backend().isolate_grammar_errors);
++    var vt = h.inner.vtable.*;
++    vt.prefix_hint = Probe.hint;
++    h.inner.vtable = &vt;
++    h.inner.isolate_grammar_errors = true;
++    Probe.expected = h.inner.ptr;
++    const wrapped = h.backend();
++    const probe = wrapped.vtable.prefix_hint orelse return error.MissingPrefixHint;
++    try std.testing.expectEqual(2, probe(wrapped.ptr, &request));
++    try std.testing.expect(wrapped.vtable.reports_fill and wrapped.isolate_grammar_errors);
++}
++
+ test "Flash Next takes kept prompt states and drafts together on any rank count" {
+     try @import("cuda_flashnext_refusal_test.zig").cache();
+ }
+--- a/zig/src/native/cuda_bound.zig
++++ b/zig/src/native/cuda_bound.zig
+@@ -18,6 +18,12 @@
+                 const x = H.bind(p);
+                 defer if (comptime @hasDecl(H, "flushPageDisk")) x.flushPageDisk();
+                 return x.inner.vtable.readout_finish.?(x.inner.ptr, s, logits);
++            }
++        }.f else null,
++        .prefix_hint = if (v.prefix_hint != null) struct {
++            fn f(p: *anyopaque, s: *const lanes.Stream) usize {
++                const x = H.bind(p);
++                return x.inner.vtable.prefix_hint.?(x.inner.ptr, s);
+             }
+         }.f else null,
+         .prefill = struct {

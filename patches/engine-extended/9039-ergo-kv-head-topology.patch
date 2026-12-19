@@ -1,0 +1,97 @@
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -129,6 +129,8 @@
+     draft_kv: ?DraftKv = null,
+     /// The loaded world; multi-rank engines override the local engine's one before publication.
+     benchmark_ranks: ?u32 = 1,
++    /// Head-parallel owners of each KV position, not independent row partitions.
++    kv_head_ranks: ?u32 = null,
+     /// Frozen public startup inventory, owned by the engine; never invokes an HTTP-thread collective.
+     benchmark_group: ?[]const u8 = null,
+     name: []const u8 = "lanes",
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -49,6 +49,7 @@
+
+ pub const Loaded = struct {
+     idle_prefix: bool = false,
++    kv_head_ranks: u32,
+     backend: be.Backend,
+     facts: lanes.Model,
+     rows: u32,
+@@ -2369,6 +2370,7 @@
+     return .{
+         .backend = own.l.backend(),
+         .idle_prefix = own.l.prefixes.enabled,
++        .kv_head_ranks = @intCast(tc.world),
+         .facts = own.l.facts(),
+         .rows = max_window,
+         .stream_bytes = 0,
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -475,6 +475,7 @@
+     const readouts: ?lanes.readout.Info = if (@hasField(@TypeOf(loaded), "readouts")) loaded.readouts else null;
+     try h.serve(io, served.facts, loaded.rows, familyInfo(F, .{
+         .benchmark_ranks = bench.ranks,
++        .kv_head_ranks = if (@hasField(L, "kv_head_ranks")) loaded.kv_head_ranks else null,
+         .benchmark_group = bench.group,
+         .lanes = streams,
+         .draft_sources = .{ .drafter = served.source },
+--- a/zig/src/server/metrics.zig
++++ b/zig/src/server/metrics.zig
+@@ -231,6 +231,18 @@
+             if (view.phases.progress) |progress|
+                 try gauge(w, "prefill_progress_tokens", "gauge", "Foreground prompt positions filled, including confirmed prefix restores.", progress);
+             if (view.positions) |p| {
++                // TP shards the heads. There is one logical row namespace
++                // shared by every rank. Counting positions per rank would
++                // multiply capacity and misstate what a new request can use.
++                if (info.kv_head_ranks) |ranks| if (ranks > 0) {
++                    try gauge(w, "kv_shard_ranks", "gauge", "Head-parallel owners of each position.", ranks);
++                    try gauge(w, "kv_shard_parts", "gauge", "Independent logical row namespaces.", 1);
++                    try gauge(w, "kv_shard_part_rows", "gauge", "Logical positions across all fixed windows.", p.total);
++                    try family(w, "kv_shard_part_free", "gauge", "Unreserved positions, in whole windows.");
++                    try w.print("{s}kv_shard_part_free{{part=\"0\"}} {d}\n", .{ prefix, p.free });
++                    try family(w, "kv_shard_part_live", "gauge", "Active requests sharing the logical row namespace.");
++                    try w.print("{s}kv_shard_part_live{{part=\"0\"}} {d}\n", .{ prefix, load.requests.?.running });
++                };
+                 try gauge(w, "window_capacity_positions", "gauge", "Logical context positions in all fixed lane windows.", p.total);
+                 try gauge(w, "window_available_positions", "gauge", "Logical positions in unreserved lanes, available one whole window at a time.", p.free);
+             }
+--- a/zig/src/server/pair_health_test.zig
++++ b/zig/src/server/pair_health_test.zig
+@@ -343,3 +343,34 @@
+     try t.expect(std.mem.indexOf(u8, wire, "tensorfold:prefix_cache_hits_total 46\n") != null);
+     try t.expect(std.mem.indexOf(u8, wire, "tensorfold:prefix_cache_queries_total 80\n") != null);
+ }
++
++test "pair failure: TP ranks own head slices of one logical position space" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var state: State = .{};
++    var rig: Rig = .{};
++    try rig.init(&state);
++    defer rig.deinit();
++    rig.host.info_.lanes = 2;
++    rig.host.info_.context_window = 262144;
++    rig.host.info_.kv_head_ranks = 4;
++    rig.host.capacity = .{ .mode = .window };
++    const srv = try rig.server(null);
++    defer srv.deinit();
++    srv.markers = @import("reply_text.zig").ergo_markers;
++    srv.load.attach(srv.engine);
++    const producer = rig.host.load.producer.?;
++    for (0..3) |i| {
++        const n: u32 = @intCast(i);
++        producer.publish(.{ .running = n, .phases = .{ .decoding = n } }, null, .{ .mode = .window, .lanes_free = 2 - n });
++        const wire = try metrics(srv, a);
++        const free = try std.fmt.allocPrint(a, "tensorfold:kv_shard_part_free{{part=\"0\"}} {d}\n", .{(2 - n) * 262144});
++        const live_count = try std.fmt.allocPrint(a, "tensorfold:kv_shard_part_live{{part=\"0\"}} {d}\n", .{n});
++        for ([_][]const u8{ "tensorfold:kv_shard_parts 1\n", "tensorfold:kv_shard_part_rows 524288\n", "tensorfold:kv_shard_ranks 4\n", free, live_count }) |line|
++            try t.expectEqual(1, std.mem.count(u8, wire, line));
++        try t.expect(std.mem.indexOf(u8, wire, "tensorfold:kv_shard_part_free{part=\"1\"}") == null);
++    }
++    producer.publish(.{ .running = 2, .phases = .{ .decoding = 2 } }, null, .{ .mode = .window, .lanes_free = 1 });
++    try t.expect(std.mem.indexOf(u8, try metrics(srv, a), "kv_shard_parts") == null);
++}

@@ -1,0 +1,73 @@
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -129,6 +129,7 @@
+         .audios = r.audios,
+         .key = if (memory_active) &.{} else r.cache_key,
+         .cache_salt = r.cacheSalt(),
++        .scoped = r.scope != 0,
+         .memory_active = memory_active,
+     }) catch {
+         freeProposer(h, job);
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -153,6 +153,7 @@
+     audios: []const Audio = &.{}, // in prompt order; the backend's audio encoder fills their rows
+     key: []const u32 = &.{},
+     cache_salt: ?u64 = null, // effective cache key and its exact optional salt
++    scoped: bool = false, // a private handover is never eligible for shared idle slots
+     memory_active: bool = false, // Folded Memory Weights v3 state injected as virtual prefix
+ };
+ pub const Stream = struct {
+@@ -203,6 +204,7 @@
+     audios: []const Audio = &.{},
+     key: []const u32 = &.{},
+     cache_salt: ?u64 = null,
++    scoped: bool = false,
+     cached: u32 = 0, // prompt tokens the backend restored from `reuse` (its prompt pass started there)
+     fill_at: std.atomic.Value(u32) = .init(0), // prompt tokens the pass has prefilled; the engine thread writes
+     reuse_failed: bool = false, // the backend's restore of `reuse` failed: it prefilled from 0
+@@ -298,6 +300,7 @@
+             .audios = spec.audios,
+             .key = spec.key,
+             .cache_salt = spec.cache_salt,
++            .scoped = spec.scoped,
+             .memory_active = spec.memory_active,
+         };
+         // under a grammar a forced close ends at the think end: the grammar takes the reply from the next token
+--- a/zig/src/families/ergo/slot_prefix.zig
++++ b/zig/src/families/ergo/slot_prefix.zig
+@@ -36,7 +36,7 @@
+ const Hit = struct { slot: u32, at: usize = 0, highest: usize = 0 };
+
+ fn eligible(s: anytype) bool {
+-    return s.key.len == 0 and s.cache_salt == null and
++    return !s.scoped and s.key.len == 0 and s.cache_salt == null and
+         s.images.len == 0 and s.audios.len == 0 and
+         !s.memory_active and !s.untaught and !s.promptOnly() and
+         s.prompt_logprobs == null and s.reuse.saved == null and s.reuse.at == 0 and
+@@ -57,6 +57,8 @@
+         ring: u64 = 0,
+         excluded: u64 = 0,
+         hit: u64 = 0,
++        prompt_tokens: u64 = 0,
++        cached_tokens: u64 = 0,
+     } = .{},
+     entries: [32]Entry = @splat(.{}),
+     tick: u64 = 0,
+@@ -147,11 +149,13 @@
+         const counter = if (!reuse) &c.stats.excluded else if (hit.at != 0) &c.stats.hit else if (blocked)
+             &c.stats.ring
+         else if (occupied) &c.stats.mismatch else &c.stats.empty;
+-        counter.* += 1;
++        counter.* +|= 1;
++        c.stats.prompt_tokens +|= ids.len;
++        c.stats.cached_tokens +|= hit.at;
+         const v = c.stats;
+-        const total = v.hit + v.empty + v.excluded + v.mismatch + v.ring;
++        const total = v.hit +| v.empty +| v.excluded +| v.mismatch +| v.ring;
+         if (total == 1 or total % 64 == 0 or (hit.at != 0 and v.hit == 1)) {
+-            std.log.info("ergo idle prefix hits={d} empty={d} excluded={d} mismatch={d} ring={d}", .{ v.hit, v.empty, v.excluded, v.mismatch, v.ring });
++            std.log.info("ergo idle prefix hits={d} empty={d} excluded={d} mismatch={d} ring={d} claimed_prompt={d} claimed_cached={d}", .{ v.hit, v.empty, v.excluded, v.mismatch, v.ring, v.prompt_tokens, v.cached_tokens });
+         }
+         c.entries[hit.slot].clear(a);
+         return hit;

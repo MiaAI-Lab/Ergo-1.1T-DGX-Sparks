@@ -1,0 +1,340 @@
+--- /dev/null
++++ b/zig/src/server/ergo_catalog_test.zig
+@@ -0,0 +1,28 @@
++//! Synthetic 64-function compatibility catalogue with a long named search tool.
++const std = @import("std");
++const part = "repository_search_";
++pub const name = "mcp__everything_claude_code__" ++ part ++ part ++ part ++ part ++ part ++ "x";
++pub const bounds =
++    \\{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":128},"path":{"type":"string","maxLength":256}},"required":["query"],"additionalProperties":false}
++;
++pub const call = "<ctrl3>{\"name\":\"" ++ name ++ "\",\"arguments\":{\"query\":\"東京\"}}<ctrl4>";
++pub const first = "<ctrl3>{\"name\":\"probe_000\",\"arguments\":{\"value\":\"ok\"}}<ctrl4>";
++pub const named = ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"" ++ name ++ "\"}}";
++
++pub fn one(a: std.mem.Allocator, label: []const u8, force_name: bool) ![]const u8 {
++    const base = try std.mem.concat(a, u8, &.{ "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"", label, "\",\"strict\":true}}]" });
++    if (!force_name) return std.mem.concat(a, u8, &.{ base, ",\"tool_choice\":\"required\"" });
++    return std.mem.concat(a, u8, &.{ base, ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"", label, "\"}}" });
++}
++
++pub fn catalog(a: std.mem.Allocator) ![]const u8 {
++    var parts: [64][]const u8 = undefined;
++    for (&parts, 0..) |*out, i| {
++        const label = try std.fmt.allocPrint(a, "probe_{d:0>3}", .{i});
++        out.* = if (i == 52)
++            "{\"type\":\"function\",\"function\":{\"name\":\"" ++ name ++ "\",\"description\":\"Search the reviewed repository with a bounded query.\",\"strict\":true,\"parameters\":" ++ bounds ++ "}}"
++        else
++            try std.mem.concat(a, u8, &.{ "{\"type\":\"function\",\"function\":{\"name\":\"", label, "\",\"description\":\"Return the exact probe value.\",\"strict\":true,\"parameters\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"enum\":[\"ok\"]}},\"required\":[\"value\"],\"additionalProperties\":false}}}" });
++    }
++    return std.mem.concat(a, u8, &.{ "[", try std.mem.join(a, ",", &parts), "]" });
++}
+--- a/zig/src/server/ergo_constraints.zig
++++ b/zig/src/server/ergo_constraints.zig
+@@ -32,7 +32,7 @@
+ }
+
+ fn validName(name: []const u8) bool {
+-    if (name.len == 0 or name.len > 64) return false;
++    if (name.len == 0 or name.len > 256) return false;
+     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+     return true;
+ }
+@@ -44,7 +44,7 @@
+ }
+
+ fn checkSchema(cx: *Cx, v: Value) errors.Refused!void {
+-    schema.validate(v) catch return cx.refuse("unsupported strict schema: use closed objects with all properties required, arrays, primitive or nullable primitive types, and string or integer enums");
++    schema.validate(v) catch return cx.refuse("unsupported strict schema: use closed objects with optional or required properties, arrays, primitive or nullable primitive types, string or integer enums, and string minLength/maxLength from 0 to 4096");
+ }
+
+ /// Catch a mistyped strict flag even when no valid flag would have enabled the auto grammar.
+@@ -64,7 +64,7 @@
+         const f = tool.get("function") orelse return cx.refuse("Ergo requires a nested function definition");
+         if (f.has("input_schema")) return cx.refuse("Ergo requires function.parameters for tool schemas");
+         const name = f.strField("name") orelse return cx.refuse("function.name must be a string");
+-        if (!validName(name)) return cx.refuse("function.name must have 1 to 64 letters, numbers, underscores or hyphens");
++        if (!validName(name)) return cx.refuse("function.name must have 1 to 256 ASCII letters, numbers, underscores or hyphens");
+         if ((try names.getOrPut(cx.a, name)).found_existing) return cx.refuse("duplicate function.name in constrained tools");
+         // No parameters means the empty argument object. A present malformed schema
+         // must not fall through to tool_grammar.parameters' no-arguments default.
+--- a/zig/src/server/ergo_route_test.zig
++++ b/zig/src/server/ergo_route_test.zig
+@@ -26,7 +26,7 @@
+         return .{ .ctx = s, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
+     }
+     fn info(_: *anyopaque) api.Info {
+-        return .{ .name = "lanes", .context_window = 4096, .structures = true };
++        return .{ .name = "lanes", .context_window = 32768, .structures = true };
+     }
+     fn submit(ctx: *anyopaque, id: api.Id, r: *const api.Request, sink: api.Sink) api.SubmitError!void {
+         const s: *Stub = @ptrCast(@alignCast(ctx));
+@@ -95,7 +95,38 @@
+     defer srv.grammars = null;
+     try budgetRequests(srv, a, &compiler, try text.tok.encode(a, call ++ "<ctrl100>"));
+     try budgetLimits(srv, a);
++    const cat = @import("ergo_catalog_test.zig");
++    const many = try std.mem.concat(a, u8, &.{ "\"tools\":", try cat.catalog(a) });
++    const many_required = try std.mem.concat(a, u8, &.{ many, ",\"tool_choice\":\"required\"" });
++    const many_named = try std.mem.concat(a, u8, &.{ many, cat.named });
++    const many_first = try std.mem.concat(a, u8, &.{ many, ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"probe_000\"}}" });
++    const label: [257]u8 = @splat('x');
++    const long_call = try std.mem.concat(a, u8, &.{ "<ctrl3>{\"name\":\"", label[0..256], "\",\"arguments\":{}}<ctrl4>" });
++    const query_response = "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"lookup\",\"strict\":true,\"schema\":" ++ cat.bounds ++ "}}";
++    const over: [129]u8 = @splat('q');
++    const invalid_query = try std.mem.concat(a, u8, &.{ "{\"query\":\"", &over, "\"}" });
++    const bad_call = try std.mem.concat(a, u8, &.{ "<ctrl3>{\"name\":\"" ++ cat.name ++ "\",\"arguments\":", invalid_query, "}<ctrl4>" });
+     for ([_]Case{
++        .{ .fields = many_required, .output = cat.first, .expect = "probe_000" },
++        .{ .fields = many, .output = cat.call, .expect = cat.name },
++        .{ .fields = many, .output = "free prose", .expect = "free prose" },
++        .{ .fields = many_first, .output = cat.first, .expect = "probe_000" },
++        .{ .fields = many_named, .output = cat.call, .expect = cat.name },
++        .{ .fields = many_named, .output = cat.first },
++        .{ .fields = many_named, .output = "<ctrl3>{\"name\":\"" ++ cat.name ++ "\",\"arguments\":{\"query\":\"\"}}<ctrl4>" },
++        .{ .fields = many_named, .output = "<ctrl3>{\"name\":\"" ++ cat.name ++ "\",\"arguments\":{\"query\":\"raw\tcontrol\"}}<ctrl4>" },
++        .{ .fields = many_named, .output = "<ctrl3>{\"name\":\"" ++ cat.name ++ "\",\"arguments\":{\"query\":\"ok\",\"path\":\"a\",\"path\":\"b\"}}<ctrl4>" },
++        .{ .fields = many_named, .output = "<ctrl3>{\"name\":\"" ++ cat.name ++ "\",\"arguments\":{\"query\":\"ok\",\"stray\":0}}<ctrl4>" },
++        .{ .fields = many_required, .output = bad_call },
++        .{ .fields = many, .output = bad_call },
++        .{ .fields = query_response, .output = invalid_query },
++        .{ .fields = query_response, .output = "{\"query\":\"raw\tcontrol\"}" },
++        .{ .fields = query_response, .output = "{\"query\":\"ok\",\"path\":\"a\",\"path\":\"b\"}" },
++        .{ .fields = query_response, .output = "{\"query\":\"good\"}", .expect = "good" },
++        .{ .fields = try cat.one(a, label[0..256], true), .output = long_call, .expect = label[0..256] },
++        .{ .fields = try cat.one(a, &label, false), .output = "!", .invalid = true },
++        .{ .fields = try cat.one(a, &label, true), .output = "!", .invalid = true },
++        .{ .fields = try cat.one(a, "bad.name", true), .output = "!", .invalid = true },
+         .{ .fields = required, .output = call, .expect = "tool_calls" },
+         .{ .fields = named, .output = call, .expect = "tool_calls" },
+         .{ .fields = tool, .output = "free prose", .expect = "free prose" },
+@@ -154,7 +185,7 @@
+             if (std.mem.eql(u8, c.output, call)) try t.expect(std.mem.indexOf(u8, wire, "lookup") != null and std.mem.indexOf(u8, wire, "\\\"x\\\":7") != null);
+         } else {
+             try t.expect(got.status >= 400 or std.mem.indexOf(u8, wire, "\"error\"") != null);
+-            for ([_][]const u8{ "invalid secret", "\"tool_calls\"", "\\\"x\\\":" }) |leak| try t.expect(std.mem.indexOf(u8, wire, leak) == null);
++            for ([_][]const u8{ "invalid secret", "\"tool_calls\"", "\\\"x\\\":", "\\\"query\\\":", "qqqqqq" }) |leak| try t.expect(std.mem.indexOf(u8, wire, leak) == null);
+         }
+     };
+ }
+--- a/zig/src/server/ergo_schema.zig
++++ b/zig/src/server/ergo_schema.zig
+@@ -38,26 +38,51 @@
+     return if (v == .string) v.string else v.int;
+ }
+
++// XGrammar builds a bounded repeat. Reject unreasonable explicit sizes before
++// compilation; a schema without maxLength still allows arbitrarily long text.
++fn bound(schema: Value, key: []const u8, fallback: usize) Error!usize {
++    const value = schema.get(key) orelse return fallback;
++    const n = value.int64() orelse return error.UnsupportedSchema;
++    if (n < 0 or n > 4096) return error.UnsupportedSchema;
++    return @intCast(n);
++}
++
++fn stringBounds(schema: Value, text: ?[]const u8) Error!void {
++    if (!schema.has("minLength") and !schema.has("maxLength")) return;
++    const lo = try bound(schema, "minLength", 0);
++    const hi = try bound(schema, "maxLength", std.math.maxInt(usize));
++    if (lo > hi) return error.UnsupportedSchema;
++    const count = std.unicode.utf8CountCodepoints(text orelse return) catch return error.UnsupportedSchema;
++    if (count < lo or count > hi) return error.UnsupportedSchema;
++}
++
+ fn enumeration(schema: Value, t: []const u8, options: Value) Error!void {
+     if (!oneOf(t, &.{ "integer", "string" }) or schema.get("type").? != .string) return error.UnsupportedSchema;
+     const values = options.items() orelse return error.UnsupportedSchema;
+     if (values.len == 0 or values.len > 256) return error.UnsupportedSchema;
+     for (values, 0..) |v, i| {
+         if (!scalar(t, v)) return error.UnsupportedSchema;
++        // An enum can take precedence over string bounds in the compiler.
++        // Refuse incompatible members instead of widening or rewriting it.
++        if (v == .string) try stringBounds(schema, v.string);
+         for (values[0..i]) |prev| if (eq(u8, literal(prev), literal(v))) return error.UnsupportedSchema;
+     }
+ }
+
+ fn objectNode(schema: Value, depth: usize) Error!void {
+     const props = schema.get("properties") orelse return error.UnsupportedSchema;
+-    const required = schema.get("required") orelse return error.UnsupportedSchema;
+     const extra = schema.get("additionalProperties") orelse return error.UnsupportedSchema;
+-    if (extra != .bool or extra.bool or props != .object or required != .array or
+-        required.array.len != props.object.count() or required.array.len > 256) return error.UnsupportedSchema;
++    if (extra != .bool or extra.bool or props != .object or props.object.count() > 256)
++        return error.UnsupportedSchema;
++    for (props.object.keys(), props.object.values()) |key, sub| {
++        if (!std.unicode.utf8ValidateSlice(key)) return error.UnsupportedSchema;
++        try node(sub, depth + 1);
++    }
++    const required = schema.get("required") orelse return;
++    if (required != .array or required.array.len > props.object.count()) return error.UnsupportedSchema;
+     for (required.array, 0..) |name, i| {
+-        if (name != .string or !std.unicode.utf8ValidateSlice(name.string)) return error.UnsupportedSchema;
++        if (name != .string or !props.has(name.string)) return error.UnsupportedSchema;
+         for (required.array[0..i]) |prev| if (eq(u8, prev.string, name.string)) return error.UnsupportedSchema;
+-        try node(props.get(name.string) orelse return error.UnsupportedSchema, depth + 1);
+     }
+ }
+
+@@ -71,12 +96,14 @@
+         if (oneOf(k, &.{ "title", "description" }) and schema.get(k).? == .string) continue;
+         if (obj and oneOf(k, &.{ "properties", "required", "additionalProperties" })) continue;
+         if (array and eq(u8, k, "items")) continue;
++        if (eq(u8, t, "string") and oneOf(k, &.{ "minLength", "maxLength" })) continue;
+         if (!obj and !array and eq(u8, k, "enum")) continue;
+         return error.UnsupportedSchema;
+     }
+     if (obj) return objectNode(schema, depth);
+     if (array) return node(schema.get("items") orelse return error.UnsupportedSchema, depth + 1);
+     if (!oneOf(t, &.{ "integer", "string", "boolean", "number" })) return error.UnsupportedSchema;
++    if (eq(u8, t, "string")) try stringBounds(schema, null);
+     if (schema.get("enum")) |options| try enumeration(schema, t, options);
+ }
+
+@@ -85,9 +112,12 @@
+     if (value == .null) return schema.get("type").? == .array;
+     if (eq(u8, t, "object")) {
+         const props = schema.get("properties") orelse return false;
+-        if (value != .object or props != .object or value.object.count() != props.object.count()) return false;
+-        for (props.object.keys(), props.object.values()) |key, sub| {
+-            if (!matches(sub, value.get(key) orelse return false)) return false;
++        if (value != .object or props != .object or value.object.count() > props.object.count()) return false;
++        if (schema.get("required")) |required| {
++            for (required.items() orelse return false) |key| if (!value.has(key.str() orelse return false)) return false;
++        }
++        for (value.object.keys(), value.object.values()) |key, found| {
++            if (!matches(props.get(key) orelse return false, found)) return false;
+         }
+         return true;
+     }
+@@ -97,6 +127,7 @@
+         return true;
+     }
+     if (!scalar(t, value)) return false;
++    if (value == .string) stringBounds(schema, value.string) catch return false;
+     if (schema.get("enum")) |options| {
+         for (options.array) |v| if (eq(u8, literal(v), literal(value))) return true;
+         return false;
+@@ -133,7 +164,7 @@
+         ,
+         \\{"type":"object","additionalProperties":false,"properties":{"x":{"type":"string","pattern":"foo"}},"required":["x"]}
+         ,
+-        \\{"type":"object","additionalProperties":false,"properties":{"x":{"type":"integer"}},"required":[]}
++        \\{"type":"object","additionalProperties":false,"properties":{"x":{"type":"integer"}},"required":["unknown"]}
+         ,
+         \\{"type":"object","additionalProperties":false,"properties":{"x":{"type":"integer","enum":["1"]}},"required":["x"]}
+         ,
+@@ -172,3 +203,60 @@
+         ,
+     }) |bad| try std.testing.expect(!try accepts(a, schema, bad));
+ }
++
++const bounded =
++    \\{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":2},"path":{"type":"string","maxLength":0},"list":{"type":"array","items":{"type":"object","properties":{"code":{"type":["string","null"],"minLength":1,"maxLength":1},"mode":{"type":"string","enum":["a","bb"],"minLength":1,"maxLength":2}},"additionalProperties":false}}},"required":["query"],"additionalProperties":false}
++;
++
++test "Ergo strict checks optional properties recursively and counts decoded Unicode scalar values" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const s = (try json.parse(a, bounded)).ok;
++    try validate(s);
++    for ([_][]const u8{
++        \\{"query":"😀"}
++        ,
++        \\{"query":"a\u0301","path":"","list":[{},{"code":null},{"code":"\ud83d\ude00"},{"mode":"bb"}]}
++        ,
++        \\{"query":"\n中"}
++        ,
++    }) |good| try std.testing.expect(try accepts(a, s, good));
++    for ([_][]const u8{
++        "{}", "{\"query\":null}", "{\"query\":1}", "{\"query\":\"\"}",
++        \\{"query":"abc"}
++        ,
++        \\{"query":"\u4e2d\ud83d\ude00x"}
++        ,
++        \\{"query":"x","path":"x"}
++        ,
++        \\{"query":"x","path":"","path":""}
++        ,
++        \\{"query":"x","list":[{"code":"aa"}]}
++        ,
++        \\{"query":"x","list":[{"code":"\ud800"}]}
++        ,
++        \\{"query":"x","list":[{"mode":"b"}]}
++        ,
++        \\{"query":"x","list":[{"unknown":1}]}
++        ,
++    }) |bad| try std.testing.expect(!try accepts(a, s, bad));
++}
++
++test "Ergo strict rejects invalid limits and unsupported constraints even on optional fields" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    for ([_][]const u8{
++        "\"type\":\"number\",\"minLength\":1",                                                     "\"type\":\"string\",\"maxLength\":null",
++        "\"type\":\"string\",\"minLength\":true",                                                  "\"type\":\"string\",\"minLength\":-1",
++        "\"type\":\"string\",\"minLength\":1.5",                                                   "\"type\":\"string\",\"maxLength\":\"12\"",
++        "\"type\":\"string\",\"maxLength\":4097",                                                  "\"type\":\"string\",\"minLength\":99999999999999999999999",
++        "\"type\":\"string\",\"minLength\":3,\"maxLength\":2",                                     "\"type\":\"string\",\"pattern\":\"x\"",
++        "\"type\":\"object\",\"properties\":{},\"required\":false,\"additionalProperties\":false", "\"type\":\"object\",\"properties\":{},\"required\":[\"bad\"],\"additionalProperties\":false",
++        "\"type\":\"object\",\"properties\":{},\"additionalProperties\":true",                     "\"type\":\"string\",\"enum\":[\"ok\",\"long\"],\"maxLength\":2",
++    }) |bad| {
++        const text = try std.mem.concat(a, u8, &.{ "{\"type\":\"object\",\"properties\":{\"x\":{", bad, "}},\"required\":[],\"additionalProperties\":false}" });
++        try std.testing.expectError(error.UnsupportedSchema, validate((try json.parse(a, text)).ok));
++    }
++}
+--- a/zig/src/server/grammar_ergo_test.zig
++++ b/zig/src/server/grammar_ergo_test.zig
+@@ -274,3 +274,50 @@
+     try t.expectEqual(@as(usize, 2), std.mem.countScalar(u32, ids, 9));
+     try t.expect(std.mem.endsWith(u8, p.text, "CodeExecutor<ctrl0>one<ctrl100>\nCodeExecutor<ctrl0>two<ctrl100>\nCodeExecutor<ctrl0>three<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"));
+ }
++
++test "real Ergo grammar: bounded Unicode string masks and optional properties in a full tool catalog" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tok = try tokenizer.loadTokenizer(t.io, std.heap.page_allocator, options.tokenizer);
++    defer tok.deinit();
++    const l = try lib.openModel(vocab, &stops);
++    defer l.close();
++    const cat = @import("ergo_catalog_test.zig");
++    const specs = (try json.parse(a, try cat.catalog(a))).ok.array;
++    try t.expectEqual(64, specs.len);
++    const g = try l.compile(.structural_tag, try tools.build(a, .ergo, specs, false));
++    defer g.free();
++    try t.expect(try admits(&tok, g, cat.first));
++    try t.expect(try admits(&tok, g, cat.call));
++    const start = "<ctrl3>{\"name\":\"" ++ cat.name ++ "\",\"arguments\":";
++    const end = "}<ctrl4>";
++    try t.expect(try admits(&tok, g, start ++ "{\"query\":\"x\",\"path\":\"目录\"}" ++ end));
++    try t.expect(!try admits(&tok, g, start ++ "{\"query\":\"\"}" ++ end));
++    try t.expect(!try admits(&tok, g, start ++ "{\"path\":\"x\"}" ++ end));
++    const repeated: [129][3]u8 = @splat("中".*);
++    for ([_]usize{ 128, 129 }) |count| {
++        const query = std.mem.sliceAsBytes(repeated[0..count]);
++        const reply = try std.mem.concat(a, u8, &.{ start ++ "{\"query\":\"", query, "\"}" ++ end });
++        try t.expectEqual(count == 128, try admits(&tok, g, reply));
++    }
++    const opt = try l.compile(.json_schema,
++        \\{"type":"object","properties":{"v":{"type":["string","null"],"maxLength":1}},"additionalProperties":false}
++    );
++    defer opt.free();
++    for ([_][]const u8{ "{}", "{\"v\":null}", "{\"v\":\"x\"}" }) |text|
++        try t.expect(try admits(&tok, opt, text));
++    for ([_][]const u8{ "{\"v\":\"xx\"}", "{\"a\":null}" }) |text|
++        try t.expect(!try admits(&tok, opt, text));
++    const bounded = try l.compile(.json_schema,
++        \\{"type":"object","properties":{"s":{"type":"string","minLength":1,"maxLength":1}},"required":["s"],"additionalProperties":false}
++    );
++    defer bounded.free();
++    for ([_][]const u8{ "中", "😀" }) |s|
++        try t.expect(try admits(&tok, bounded, try std.mem.concat(a, u8, &.{ "{\"s\":\"", s, "\"}" })));
++    for ([_][]const u8{ "", "ab", "中文" }) |s|
++        try t.expect(!try admits(&tok, bounded, try std.mem.concat(a, u8, &.{ "{\"s\":\"", s, "\"}" })));
++    // In v0.2.8 the bounded character class can reject escapes or admit
++    // raw controls. The final JSON parser remains authoritative (route tests).
++    try t.expect(!try admits(&tok, bounded, "{\"s\":\"\\u4e2d\"}"));
++}

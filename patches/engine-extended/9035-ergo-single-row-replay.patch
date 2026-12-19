@@ -1,0 +1,80 @@
+--- a/zig/src/families/ergo/engine.zig
++++ b/zig/src/families/ergo/engine.zig
+@@ -462,6 +462,30 @@
+         try e.runPrompt(slot, p0, tokens, .logits_bf16);
+         try e.downloadMasked(entry.logits);
+         entry.ready = p0 + tokens.len;
++    }
++
++    /// A warm prompt with one row left has exactly one decode input and no tree.
++    /// Keep the prompt's full-logit sampler and its original position key.
++    pub fn promptSingle(e: *Engine, slot: u32, p0: usize, token: i64, masked_first: bool, rule: ?cuda.sample.Rule) !void {
++        e.discardMasked(slot);
++        if (e.dr != null) return error.UnexpectedDrafter;
++        if (slot >= e.model.slots) return error.BadSlot;
++        if (p0 == 0) return error.BadPosition;
++        try e.checkMaskedInput(p0, &.{token});
++        const entry = if (masked_first) try e.masked_rows.begin(e.gpa, e.model.slots, slot, e.w.cfg.vocab_size) else null;
++        const pos: u32 = @intCast(p0);
++        const row: fwd.Row = .{ .slot = slot, .pos = pos, .rope_pos = pos, .token = token };
++        const head: fwd.HeadMode = if (masked_first or rule != null) .logits_bf16 else .argmax;
++        try e.send(&.{ @backingInt(Op.forward), 1, @backingInt(head), slot, pos, token });
++        try e.model.decode(e.s, &.{row}, head);
++        if (entry) |dst| {
++            try e.downloadMasked(dst.logits);
++            dst.ready = p0 + 1;
++        } else if (rule) |sample| {
++            try e.model.sampleTo(e.s, &.{sample}, &.{@intCast(p0)}, e.sampled[0..1]);
++        } else {
++            try e.model.argmaxTo(e.s, 1, e.ids[0..1]);
++        }
+     }
+
+     pub fn firstMasked(e: *Engine, slot: u32, position: u64, mask: []const u32, settings: ?lanes.Sampling) !u32 {
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -127,6 +127,8 @@
+     failed: std.atomic.Value(bool) = .init(false),
+     prefixes: prefix.Cache = .{},
+     structured: bool = false,
++    single_replay: bool = false,
++    single_replays: u64 = 0,
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+     costs: [max_window]lanes.config.Cost = undefined,
+@@ -967,7 +969,13 @@
+         const rule: ?cuda.sample.Rule = if (last and !greedy) cuda.sample.rule(s.sampling.?) else null;
+         const meta: i32 = @intCast(ids.len - 1);
+         const masked = last and s.grammar != null;
+-        const launch = if (masked)
++        // Only the first call after a physical cache hit may use the decode graph.
++        // A cold 4097-row prompt or a multi-row suffix can also end in one row.
++        const single = l.single_replay and l.prefixes.enabled and s.cached > 0 and
++            at == s.cached and n == 1 and last;
++        const launch = if (single)
++            l.e.promptSingle(lane.slot, at, toks[0], masked, rule)
++        else if (masked)
+             l.e.promptMasked(lane.slot, at, toks[0..n])
+         else
+             l.e.promptChunk(lane.slot, at, toks[0..n], head_mode, rule, meta);
+@@ -982,6 +990,11 @@
+                 l.poison(err);
+                 return err;
+             };
++        }
++        if (single) {
++            l.single_replays +%= 1;
++            if (l.single_replays == 1 or l.single_replays % 64 == 0)
++                std.log.info("ergo idle prefix single_replays={d}", .{l.single_replays});
+         }
+         lane.progress.verified(at + n, 0);
+         if (last and !masked) {
+@@ -2267,6 +2280,8 @@
+             .e = e,
+             .free = if (su.slots == 32) ~@as(u32, 0) else (@as(u32, 1) << @intCast(su.slots)) - 1,
+             .structured = std.mem.eql(u8, envGet("TF_ERGO_STRUCTURED") orelse "", "1"),
++            .single_replay = e.dr == null and !e.model.no_graph and
++                std.mem.eql(u8, envGet("TF_ERGO_PREFIX_SINGLE") orelse "", "1"),
+             .prefixes = .{
+                 .enabled = std.mem.eql(u8, envGet("TF_ERGO_PREFIX_REUSE") orelse "", "1"),
+                 .snapshots = e.checkpoints != null,
