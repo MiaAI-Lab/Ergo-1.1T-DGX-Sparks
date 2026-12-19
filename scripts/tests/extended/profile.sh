@@ -14,6 +14,19 @@ profile() {
   env -i PATH="$PATH" HOME="$HOME" "$@" bash -euo pipefail -c '
     source scripts/config.sh
     source scripts/nodes.sh
+    test "$TP" = 4
+    test "$PARALLEL" = 4
+    test "$KV" = fp8
+    test "$PREFILL_SHARE" = 0.68
+    test "$DSPARK_DIR" = "$HOME/models/hf/Ergo-dspark"
+    test "$DSPARK_HF_REPO" = Amazon-FMR/Ergo-dspark
+    if [[ "$ERGO_CODEBOOK" == mcg ]]; then
+      test "$ERGO_MCG" = 1
+      test "$MODEL_DIR" = "$HOME/models/hf/Ergo-1.1T-EXL3-2.5bpw"
+    else
+      test "$ERGO_MCG" = 0
+      test "$MODEL_DIR" = "$HOME/models/hf/Ergo-1.1T-EXL3-2.5bpw-mul1"
+    fi
     printf "%s %s %s %s %s %s\n" "$ZIG_VERSION" "$ERGO_CODEBOOK" "$CONTEXT" "$TF_ERGO_KV5" "${TF_ERGO_PREFILL_W8A8-unset}" "${ERGO_PREFIX-off}"
     compute_patches_hash
   '
@@ -22,6 +35,8 @@ profile() {
 stock=$(profile)
 mcg=$(profile ERGO_MCG=1)
 extra=$(profile ERGO_EXTENDED=1)
+test "${stock##*$'\n'}" != "${mcg##*$'\n'}"
+test "${stock##*$'\n'}" != "${extra##*$'\n'}"
 [[ "$stock" == "0.17.0 mul1 524288 1 unset off"* ]] || exit 1
 [[ "$mcg" == "0.17.0 mcg 262144 0 unset off"* ]] || exit 1
 [[ "$extra" == "0.17.1 mul1 262144 0 0 off"* ]] || exit 1
