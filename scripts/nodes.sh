@@ -52,6 +52,12 @@ compute_patches_hash() {
         sha256sum "$p" | awk '{print $1}'
       done
     fi
+    if [[ "$ERGO_EXTENDED" == 1 ]]; then
+      for p in "$REPO_ROOT"/patches/engine-extended/*.patch; do
+        printf 'engine-extended/%s ' "${p##*/}"
+        sha256sum "$p" | awk '{print $1}'
+      done
+    fi
   } | sha256sum | awk '{print substr($1, 1, 12)}'
 }
 

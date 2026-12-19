@@ -107,6 +107,14 @@ common_env() {
     -e "TF_ERGO_DENSE_Q8=${TF_ERGO_DENSE_Q8}"
     -e "TENSORFOLD_PREFILL_SHARE=${PREFILL_SHARE}"
   )
+  if [[ "$ERGO_EXTENDED" == 1 ]]; then
+    # Prefix reuse can reveal shared history through timing. Require one trust domain.
+    local reuse=0
+    if [[ "$ERGO_PREFIX" == single-domain ]]; then reuse=1; fi
+    args+=(-e TF_ERGO_STRUCTURED=1
+           -e "TF_ERGO_PREFIX_REUSE=$reuse" -e "TF_ERGO_PREFIX_HINT=$reuse"
+           -e "TF_ERGO_PREFIX_SNAPSHOT=$reuse" -e TF_ERGO_PREFIX_SINGLE=0)
+  fi
   [[ -z "${PREFILL_BUDGET:-}" ]] || args+=(-e "TENSORFOLD_PREFILL_BUDGET=${PREFILL_BUDGET}")
   [[ -z "${TF_EXTRA_EOS:-}" ]] || args+=(-e "TF_EXTRA_EOS=${TF_EXTRA_EOS}")
   [[ -z "${TF_ERGO_NO_GRAPH:-}" ]] || args+=(-e "TF_ERGO_NO_GRAPH=${TF_ERGO_NO_GRAPH}")
