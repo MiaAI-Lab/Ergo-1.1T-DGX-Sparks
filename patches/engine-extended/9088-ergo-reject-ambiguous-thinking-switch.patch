@@ -1,0 +1,231 @@
+--- a/zig/src/server/ergo_constraints.zig
++++ b/zig/src/server/ergo_constraints.zig
+@@ -4,6 +4,21 @@
+ const errors = @import("errors.zig");
+ const schema = @import("ergo_schema.zig");
+ const Cx = errors.Cx;
++
++/// Reject malformed explicit switches before generic truthiness converts
++/// a nonempty string (including "false") to true. Keep the documented
++/// precedence of enable_thinking, the two thinking aliases and effort.
++pub fn checkThinkingSwitch(cx: *Cx, body: Value) errors.Refused!void {
++    const kwargs = body.field("chat_template_kwargs") orelse return;
++    if (kwargs != .object) {
++        cx.param = "chat_template_kwargs";
++        return cx.refuse("chat_template_kwargs must be an object or null");
++    }
++    if (kwargs.get("enable_thinking")) |flag| if (flag != .bool) {
++        cx.param = "chat_template_kwargs.enable_thinking";
++        return cx.refuse("chat_template_kwargs.enable_thinking must be a boolean");
++    };
++}
+
+ /// Called after OpenAI's integer normalization. Oversized integers are still
+ /// represented as decimal strings in the JSON tree. Never turn them into zero.
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -52,7 +52,7 @@
+ pub fn post(srv: *Server, conn: *Conn, a: Allocator, is_chat: bool) void {
+     const startup_at = @import("core").startup_receipt.offset();
+     var cx: Cx = .{ .a = a };
+-    const body = http_body.readJsonPolicy(conn, &cx, @import("audio.zig").bodyLimit(srv.info), is_chat and @import("reply_text.zig").isErgo(srv.markers)) catch {
++    const body = http_body.readJsonPolicy(conn, &cx, @import("audio.zig").bodyLimit(srv.info), @import("reply_text.zig").isErgo(srv.markers)) catch {
+         const err = errorBody(a, &cx, if (is_chat) "messages" else "prompt") catch return;
+         return routes.sendValue(conn, a, cx.status(), wrapError(a, err) catch return);
+     };
+@@ -172,6 +172,11 @@
+     // a choice's rows or required call would be its own: these alone do not split over n choices
+     if (n > 1 and (logprobs != null or sampling.contains("tool_call_required"))) return cx.refuse("n above 1 cannot be served with logprobs or a required tool call");
+     if (n > 1 and cortheon.engages(srv, cx.a, raw, is_chat, &input)) return cx.refuse("n above 1 is not served by --cortheon's turn loop: send \"cortheon\": false");
++    if (input.prompt == null and @import("reply_text.zig").isErgo(srv.markers)) {
++        const ergo = @import("ergo_constraints.zig");
++        try ergo.checkThinkingSwitch(cx, body);
++        if (!is_chat) try ergo.checkThinkingBudget(cx, body);
++    }
+     const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);
+     if (thinking.effort) |e| try sampling.put(cx.a, "reasoning_effort", .{ .string = e });
+     if (thinking.enable) |on| try sampling.put(cx.a, "enable_thinking", .{ .bool = on });
+--- a/zig/src/server/tokens.zig
++++ b/zig/src/server/tokens.zig
+@@ -32,6 +32,8 @@
+         error.Refused => return cx.refuse(cx.message), // a ValueError here is a RequestError
+         else => |x| return x,
+     };
++    if (@import("reply_text.zig").isErgo(srv.markers))
++        try @import("ergo_constraints.zig").checkThinkingSwitch(cx, body);
+     const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);
+     const on = thinking.enable orelse srv.config.enable_thinking;
+     cx.clear_thinking = thinking.clear;
+@@ -110,7 +112,8 @@
+ pub fn post(srv: *Server, conn: *Conn, a: Allocator, route: []const u8) void {
+     var cx: Cx = .{ .a = a };
+     const reply = blk: {
+-        const body = http_body.readJson(conn, &cx) catch break :blk null;
++        const unique = @import("reply_text.zig").isErgo(srv.markers) and !std.mem.endsWith(u8, route, "/detokenize");
++        const body = http_body.readJsonPolicy(conn, &cx, http_body.limit, unique) catch break :blk null;
+         const run = if (std.mem.endsWith(u8, route, "/apply-template")) applyTemplate(srv, &cx, body) else if (std.mem.endsWith(u8, route, "/detokenize")) detokenize(srv, &cx, body) else tokenize(srv, &cx, body);
+         break :blk run catch null;
+     };
+--- a/zig/src/server/responses.zig
++++ b/zig/src/server/responses.zig
+@@ -85,7 +85,9 @@
+         .ok => |b| b,
+         .refused => |m| return refuse(conn, a, m, 400, null),
+     };
+-    const body = switch (json.parse(a, if (raw.len == 0) "{}" else raw) catch return) {
++    const ergo = @import("reply_text.zig").isErgo(srv.markers);
++    const bytes = if (raw.len == 0) "{}" else raw;
++    const body = switch ((if (ergo) json.parseUnique(a, bytes) else json.parse(a, bytes)) catch return) {
+         .ok => |v| v,
+         .err => return refuse(conn, a, "the request body is not JSON", 400, null),
+     };
+@@ -99,6 +101,8 @@
+     if (t.background) {
+         // Background requests acknowledge the job before the normal OpenAI plan runs.
+         openai.checkDraft(srv, &cx, body) catch return refuse(conn, a, cx.message, 400, "draft");
++        if (ergo) @import("ergo_constraints.zig").checkThinkingSwitch(&cx, body) catch
++            return refuse(conn, a, cx.message, 400, cx.param);
+         return background.create(srv, conn, a, body, t, held);
+     }
+     switch (turn(srv, a, conn, &cx, body, t, @import("responses_sink.zig").sse(conn), .{})) {
+--- a/zig/src/server/responses_ws_turn.zig
++++ b/zig/src/server/responses_ws_turn.zig
+@@ -28,7 +28,8 @@
+     const a = arena.allocator();
+     s.conn.gone_hook = .{ .ctx = s, .call = read.pollGone };
+     defer s.conn.gone_hook = null;
+-    const parsed = json.parse(a, text) catch return s.closeWith(1011, "out of memory");
++    const ergo = @import("reply_text.zig").isErgo(s.srv.markers);
++    const parsed = (if (ergo) json.parseUnique(a, text) else json.parse(a, text)) catch return s.closeWith(1011, "out of memory");
+     const body: Value = if (parsed == .ok and parsed.ok == .object) parsed.ok else .null;
+     const kind = body.strField("type") orelse "";
+     if (std.mem.eql(u8, kind, "response.create")) return create(s, a, body);
+--- a/zig/src/server/responses_owner_test.zig
++++ b/zig/src/server/responses_owner_test.zig
+@@ -285,3 +285,126 @@
+     try t.expectEqual(false, f.observed_auto.?);
+     try t.expectEqual(true, f.observed_draft.?);
+ }
++
++const ergo_chat = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]";
++const ergo_response = "\"input\":\"hi\",\"store\":false";
++
++fn rejectToggle(f: *Fixture, a: A, path_name: []const u8, payload: []const u8, extra: []const u8) !void {
++    const body = try std.fmt.allocPrint(a, "{{{s},{s}}}", .{ payload, extra });
++    const before = f.submitted;
++    const reply = try f.http(a, "POST", path_name, null, body);
++    errdefer std.debug.print("path={s} extra={s} status={d} submitted={d} auto={?}\n", .{ path_name, extra, reply.status, f.submitted - before, f.observed_auto });
++    try t.expectEqual(@as(u16, 400), reply.status);
++    try t.expectEqual(before, f.submitted);
++    try t.expect((try json.parse(a, reply.body)).ok.get("error") != null);
++}
++
++test "Responses owner: Ergo refuses truthy strings in enable_thinking before submission" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Fixture = undefined;
++    try f.init(&.{});
++    defer f.deinit();
++    f.srv.config.use_drafts = true;
++    f.srv.config.enable_thinking = true;
++    f.srv.markers = @import("reply_text.zig").ergo_markers;
++    try rejectToggle(&f, a, "/v1/chat/completions", ergo_chat, "\"chat_template_kwargs\":{\"enable_thinking\":\"false\"}");
++}
++
++test "Responses owner: Ergo invalid template switches and duplicate keys fail before consuming a slot" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Fixture = undefined;
++    try f.init(&.{});
++    defer f.deinit();
++    f.srv.config.enable_thinking = true;
++    f.srv.markers = @import("reply_text.zig").ergo_markers;
++    try rejectToggle(&f, a, "/v1/completions", ergo_chat, "\"thinking_budget\":-1");
++    for ([_][]const u8{
++        "\"chat_template_kwargs\":{\"enable_thinking\":null}",
++        "\"chat_template_kwargs\":{\"enable_thinking\":0}",
++        "\"chat_template_kwargs\":{\"enable_thinking\":1}",
++        "\"chat_template_kwargs\":{\"enable_thinking\":[]}",
++        "\"chat_template_kwargs\":{\"enable_thinking\":{}}",
++        "\"chat_template_kwargs\":{\"enable_thinking\":\"false\"}",
++        "\"chat_template_kwargs\":\"false\"",
++        "\"chat_template_kwargs\":[]",
++        "\"chat_template_kwargs\":false",
++        "\"chat_template_kwargs\":{\"enable_thinking\":true,\"enable_\\u0074hinking\":false}",
++        "\"chat_template_kwargs\":{},\"chat_template_kwargs\":{}",
++    }) |extra| {
++        for ([_][]const u8{ "", ",\"stream\":true" }) |stream| {
++            try rejectToggle(&f, a, "/v1/chat/completions", try std.mem.concat(a, u8, &.{ ergo_chat, stream }), extra);
++            try rejectToggle(&f, a, "/v1/completions", try std.mem.concat(a, u8, &.{ ergo_chat, stream }), extra);
++            try rejectToggle(&f, a, "/v1/responses", try std.mem.concat(a, u8, &.{ ergo_response, stream }), extra);
++        }
++        for ([_][]const u8{ "/tokenize", "/v1/tokenize", "/apply-template", "/v1/apply-template" }) |route|
++            try rejectToggle(&f, a, route, ergo_chat, extra);
++        try rejectToggle(&f, a, "/v1/responses", "\"input\":\"hi\",\"background\":true", extra);
++    }
++}
++
++test "Responses owner: Ergo keeps thinking alias priority and valid non-Ergo calls unchanged" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Fixture = undefined;
++    try f.init(&.{});
++    defer f.deinit();
++    f.srv.config.use_drafts = true;
++    f.srv.config.enable_thinking = true;
++    const malformed = "{" ++ ergo_chat ++ ",\"chat_template_kwargs\":{\"enable_thinking\":\"false\"}}";
++    try t.expectEqual(@as(u16, 200), (try f.http(a, "POST", "/v1/chat/completions", null, malformed)).status);
++    f.srv.markers = @import("reply_text.zig").ergo_markers;
++    const Case = struct { []const u8, bool };
++    for ([_]Case{
++        .{ "\"chat_template_kwargs\":null", true },
++        .{ "\"chat_template_kwargs\":{}", true },
++        .{ "\"chat_template_kwargs\":{\"enable_thinking\":true},\"thinking\":false,\"reasoning_effort\":\"none\"", true },
++        .{ "\"chat_template_kwargs\":{\"enable_thinking\":false,\"thinking\":true},\"thinking\":true", false },
++        .{ "\"chat_template_kwargs\":{\"thinking\":{\"type\":\"disabled\"}},\"thinking\":true", false },
++        .{ "\"chat_template_kwargs\":{\"thinking\":true},\"thinking\":false", true },
++        .{ "\"thinking\":{\"type\":\"disabled\"}", false },
++        .{ "\"thinking\":true,\"reasoning_effort\":\"none\"", true },
++        .{ "\"thinking\":false", false },
++        .{ "\"reasoning_effort\":\"none\"", false },
++    }) |case| {
++        const body = try std.fmt.allocPrint(a, "{{{s},{s}}}", .{ ergo_chat, case[0] });
++        const reply = try f.http(a, "POST", "/v1/chat/completions", null, body);
++        try t.expectEqual(@as(u16, 200), reply.status);
++        const runtime = (try json.parse(a, reply.body)).ok.get("tensorfold").?;
++        try t.expectEqual(case[1], runtime.get("enable_thinking").?.bool);
++        try t.expectEqual(!case[1], f.observed_auto.?);
++    }
++}
++
++test "Responses owner: valid Ergo switches still work over Responses and template preview" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Fixture = undefined;
++    try f.init(&.{});
++    defer f.deinit();
++    f.srv.config.enable_thinking = true;
++    f.srv.config.use_drafts = true;
++    f.srv.markers = @import("reply_text.zig").ergo_markers;
++    for ([_]bool{ true, false }) |enabled| {
++        const flag = try std.fmt.allocPrint(a, "\"chat_template_kwargs\":{{\"enable_thinking\":{}}}", .{enabled});
++        const preview = try std.fmt.allocPrint(a, "{{{s},{s}}}", .{ ergo_chat, flag });
++        const before = f.submitted;
++        for ([_][]const u8{ "/tokenize", "/v1/tokenize", "/apply-template", "/v1/apply-template" }) |route| {
++            const reply = try f.http(a, "POST", route, null, preview);
++            try t.expectEqual(@as(u16, 200), reply.status);
++        }
++        try t.expectEqual(before, f.submitted);
++        for ([_]bool{ true, false }) |stream| {
++            const body = try std.fmt.allocPrint(a, "{{{s},{s},\"stream\":{}}}", .{ ergo_response, flag, stream });
++            const got = try f.http(a, "POST", "/v1/responses", null, body);
++            try t.expectEqual(@as(u16, 200), got.status);
++            try t.expectEqual(!enabled, f.observed_auto.?);
++        }
++        try t.expectEqual(before + 2, f.submitted);
++    }
++}

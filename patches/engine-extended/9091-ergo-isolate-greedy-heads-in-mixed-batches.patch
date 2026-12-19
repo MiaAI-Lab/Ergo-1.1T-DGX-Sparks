@@ -1,0 +1,80 @@
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -1343,16 +1343,59 @@
+     }
+
+     fn verifyPlain(l: *Lanes, windows: []const be.Window, out: []be.Verified) anyerror!void {
++        // A zero-temperature row must use FP32 argmax, even next to a
++        // sampled stream. BF16 top_k=1 can turn two scores into a tie.
++        if (windows.len != out.len or windows.len > fwd.MAX_DECODE_ROWS) return error.BadRows;
++        if (windows.len == 0) return;
++        var greedy: usize = 0;
++        var total: usize = 0;
++        for (windows) |w| {
++            if (w.rows() > fwd.MAX_DECODE_ROWS - total) return error.TooManyRows;
++            total += w.rows();
++            greedy += @intFromBool(!usesSampling(w));
++        }
++        if (greedy == 0 or greedy == windows.len) return l.verifyHead(windows, out, greedy != 0);
++        return l.verifyMixed(windows, out, greedy);
++    }
++
++    fn usesSampling(w: be.Window) bool {
++        const sampling = w.stream.sampling orelse return false;
++        return sampling.temperature > 0;
++    }
++
++    // Group whole windows, never individual proposal rows. Both TP passes
++    // reuse the same scratch; copy the descriptors back to the original
++    // indices since verification may also change slice lengths and flags.
++    fn verifyMixed(l: *Lanes, windows: []const be.Window, out: []be.Verified, greedy: usize) !void {
++        var ordered: [fwd.MAX_DECODE_ROWS]be.Window = undefined;
++        var results: [fwd.MAX_DECODE_ROWS]be.Verified = undefined;
++        var indices: [fwd.MAX_DECODE_ROWS]usize = undefined;
++        var next = [2]usize{ 0, greedy };
++        for (windows, out, 0..) |w, o, i| {
++            const lane = l.lanes.getPtr(w.stream) orelse return error.UnknownStream;
++            if (w.held > lane.nheld) return error.NoHeldDrafts;
++            const mode = @intFromBool(usesSampling(w));
++            const j = next[mode];
++            next[mode] += 1;
++            ordered[j] = w;
++            results[j] = o;
++            indices[j] = i;
++        }
++        try l.verifyHead(ordered[0..greedy], results[0..greedy], true);
++        try l.verifyHead(ordered[greedy..windows.len], results[greedy..windows.len], false);
++        for (indices[0..windows.len], 0..) |idx, i| out[idx] = results[i];
++    }
++
++    fn verifyHead(l: *Lanes, windows: []const be.Window, out: []be.Verified, all_greedy: bool) anyerror!void {
+         var rows: [fwd.MAX_DECODE_ROWS]fwd.Row = undefined;
+         var rules: [fwd.MAX_DECODE_ROWS]cuda.sample.Rule = undefined;
+         var metas: [fwd.MAX_DECODE_ROWS]i32 = undefined;
+         var draft_idx: [fwd.MAX_DECODE_ROWS]i32 = @splat(-1);
+         var n: usize = 0;
+-        var all_greedy = true;
+         for (windows) |w| {
+             const lane = l.lanes.getPtr(w.stream) orelse return error.UnknownStream;
+             const stream_rule = cuda.sample.ruleFor(w.stream.sampling);
+-            if (stream_rule != null) all_greedy = false;
++            if ((stream_rule == null) != all_greedy) return error.InconsistentErgoHead;
+             const nr = w.rows();
+             if (n + nr > fwd.MAX_DECODE_ROWS) return error.TooManyRows;
+             if (w.held > lane.nheld) return error.NoHeldDrafts;
+@@ -1384,14 +1427,7 @@
+                     .rope_pos = rp,
+                     .tree_mask = if (w_is_tree) masks[r] else 0,
+                 };
+-                rules[n + r] = stream_rule orelse cuda.sample.Rule{
+-                    .seed = 0,
+-                    .inv_t = 1.0,
+-                    .top_p = 1.0,
+-                    .near = 20.0,
+-                    .min_log = -std.math.inf(f32),
+-                    .top_k = 1,
+-                };
++                if (stream_rule) |rule| rules[n + r] = rule;
+                 metas[n + r] = @intCast(rp);
+                 draft_idx[n + r] = if (l.dspark_rej and stream_rule != null and stream_rule.?.top_k == 0 and w.held > 0 and r < w.held)
+                     @intCast(lane.slot * dspark.DRAFTS + r)

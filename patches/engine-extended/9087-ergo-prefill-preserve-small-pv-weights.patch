@@ -1,0 +1,88 @@
+--- a/zig/kernels/cuda/ergo/attention.cu
++++ b/zig/kernels/cuda/ergo/attention.cu
+@@ -40,6 +40,17 @@
+     const __half2_raw a = __nv_cvt_fp8x2_to_halfraw2(p[0], __NV_E4M3);
+     const __half2_raw b = __nv_cvt_fp8x2_to_halfraw2(p[1], __NV_E4M3);
+     return make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
++}
++
++// In FP8-QK + half-PV prefill only, compensate the weight lift on
++// the other MMA operand. 0x0400 is half 2^-14. Even min E4M3
++// (2^-9) becomes an exact 2^-23. No FTZ, no gain on the accumulator.
++__device__ __forceinline__ uint2 ergo_pv_widen(uint32_t w) {
++    const uint2 raw = widen4_f16(w);
++    uint2 result;
++    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(result.x) : "r"(raw.x), "r"(0x04000400u));
++    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(result.y) : "r"(raw.y), "r"(0x04000400u));
++    return result;
+ }
+
+ // Exact widening of 4 E4M3 FP8 values into 2 BF16x2 pairs (every E4M3 value is exact in BF16).
+@@ -2769,8 +2780,8 @@
+             }
+         }
+         {
+-            const uint2 vw0 = widen4_f16(v16.x), vw1 = widen4_f16(v16.y);
+-            const uint2 vw2 = widen4_f16(v16.z), vw3 = widen4_f16(v16.w);
++            const uint2 vw0 = ergo_pv_widen(v16.x), vw1 = ergo_pv_widen(v16.y);
++            const uint2 vw2 = ergo_pv_widen(v16.z), vw3 = ergo_pv_widen(v16.w);
+             *reinterpret_cast<uint4*>(&Vbuf[kk][swz8(kk, c16 * 2)])     = make_uint4(vw0.x, vw0.y, vw1.x, vw1.y);
+             *reinterpret_cast<uint4*>(&Vbuf[kk][swz8(kk, c16 * 2 + 1)]) = make_uint4(vw2.x, vw2.y, vw3.x, vw3.y);
+         }
+@@ -2840,6 +2851,11 @@
+             m0 = mx0;
+             m1 = mx1;
+             prev_tv0 = scales.first; prev_tv1 = scales.second;
++            // For visible keys, p <= 1 and Vsc <= the selected tile scale.
++            // Use the spare FP16 exponent range before P@V. The MMA
++            // accumulator is FP32. Leave l, m and the tile rescaling alone.
++            const float pv_inv0 = inv_tv0 * 0x1p14f;
++            const float pv_inv1 = inv_tv1 * 0x1p14f;
+             const float m0_sub = (mx0 == -INFINITY) ? 0.0f : mx0;
+             const float m1_sub = (mx1 == -INFINITY) ? 0.0f : mx1;
+             // Pack pa[2][4] first to retire sc[4][4] (-8 regs), then ldmatrix_x4_trans + b_cur/b_nxt pipeline (100% bit-exact FP16 P@V, -26.9 ms @28K!)
+@@ -2858,8 +2874,8 @@
+                     const float p11 = interior ? exp2f(sc[j][3] - m1_sub) : ((sc[j][3] == -INFINITY) ? 0.0f : exp2f(sc[j][3] - m1_sub));
+                     l0 += p00 + p01;
+                     l1 += p10 + p11;
+-                    pa[s][2 * u + 0] = pack_f16(ergo_scale_weight(p00, vs0, inv_tv0), ergo_scale_weight(p01, vs1, inv_tv0));
+-                    pa[s][2 * u + 1] = pack_f16(ergo_scale_weight(p10, vs0, inv_tv1), ergo_scale_weight(p11, vs1, inv_tv1));
++                    pa[s][2 * u + 0] = pack_f16(ergo_scale_weight(p00, vs0, pv_inv0), ergo_scale_weight(p01, vs1, pv_inv0));
++                    pa[s][2 * u + 1] = pack_f16(ergo_scale_weight(p10, vs0, pv_inv1), ergo_scale_weight(p11, vs1, pv_inv1));
+                 }
+             }
+             uint32_t bc0, bc1, bc2, bc3, bn0, bn1, bn2, bn3;
+@@ -3387,8 +3403,8 @@
+             }
+         }
+         {
+-            const uint2 vw0 = widen4_f16(v16.x), vw1 = widen4_f16(v16.y);
+-            const uint2 vw2 = widen4_f16(v16.z), vw3 = widen4_f16(v16.w);
++            const uint2 vw0 = ergo_pv_widen(v16.x), vw1 = ergo_pv_widen(v16.y);
++            const uint2 vw2 = ergo_pv_widen(v16.z), vw3 = ergo_pv_widen(v16.w);
+             *reinterpret_cast<uint4*>(&Vbuf[kk][swz8(kk, c16 * 2)])     = make_uint4(vw0.x, vw0.y, vw1.x, vw1.y);
+             *reinterpret_cast<uint4*>(&Vbuf[kk][swz8(kk, c16 * 2 + 1)]) = make_uint4(vw2.x, vw2.y, vw3.x, vw3.y);
+         }
+@@ -3449,6 +3465,11 @@
+                 }
+             }
+             l0 *= f0; l1 *= f1; m0 = mx0; m1 = mx1; prev_tv0 = scales.first; prev_tv1 = scales.second;
++            // For visible keys, p <= 1 and Vsc <= the selected tile scale.
++            // Use the spare FP16 exponent range before P@V. The MMA
++            // accumulator is FP32. Leave l, m and the tile rescaling alone.
++            const float pv_inv0 = inv_tv0 * 0x1p14f;
++            const float pv_inv1 = inv_tv1 * 0x1p14f;
+             const float m0_sub = (mx0 == -INFINITY) ? 0.0f : mx0;
+             const float m1_sub = (mx1 == -INFINITY) ? 0.0f : mx1;
+             uint32_t pa[2][4];
+@@ -3464,8 +3485,8 @@
+                     const float p10 = interior ? exp2f(sc[j][2] - m1_sub) : ((sc[j][2] == -INFINITY) ? 0.0f : exp2f(sc[j][2] - m1_sub));
+                     const float p11 = interior ? exp2f(sc[j][3] - m1_sub) : ((sc[j][3] == -INFINITY) ? 0.0f : exp2f(sc[j][3] - m1_sub));
+                     l0 += p00 + p01; l1 += p10 + p11;
+-                    pa[s][2 * u + 0] = pack_f16(ergo_scale_weight(p00, vs0, inv_tv0), ergo_scale_weight(p01, vs1, inv_tv0));
+-                    pa[s][2 * u + 1] = pack_f16(ergo_scale_weight(p10, vs0, inv_tv1), ergo_scale_weight(p11, vs1, inv_tv1));
++                    pa[s][2 * u + 0] = pack_f16(ergo_scale_weight(p00, vs0, pv_inv0), ergo_scale_weight(p01, vs1, pv_inv0));
++                    pa[s][2 * u + 1] = pack_f16(ergo_scale_weight(p10, vs0, pv_inv1), ergo_scale_weight(p11, vs1, pv_inv1));
+                 }
+             }
+             uint32_t bc0, bc1, bc2, bc3, bn0, bn1, bn2, bn3;

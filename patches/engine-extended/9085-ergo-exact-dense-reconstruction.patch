@@ -1,0 +1,292 @@
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -4087,18 +4087,64 @@
+ }
+
+ // Load-time EXL3 mul1 dense dequantization kernels:
+-//   1. ergo_exl3_mul1_unpack_k{6,8,10,12}: decode trellis [K/16, N/16, k2*8] -> FWHT_K * suh -> half W_tmp[K, N]
+-//   2. ergo_exl3_mul1_rot_n_transpose: FWHT_N * svh + transpose -> bf16 W_out[N, K]
+-//   3. ergo_bf16_to_q8: per-row symmetric INT8 quantization -> int8 W_q8[N, K] + f32 scales[N]
++// All 65536 decoded mul1 states are multiples of 2^-17 with magnitude <= 3.453125.
++// An unscaled K butterfly thus fits int (<= 57933824), the N butterfly needs
++// long long (<= 7415529472). Keep both exact and apply the diagonal factors
++// after the second transform. This does not change routed-expert arithmetic.
++template <typename T>
++__device__ __forceinline__ void ergo_grid_fwht(T (&v)[4], int lane) {
++    const T a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
++    v[0] = a + c;
++    v[1] = b + d;
++    v[2] = a - c;
++    v[3] = b - d;
++#pragma unroll
++    for (int m = 1; m < 32; m <<= 1) {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const T other = __shfl_xor_sync(0xffffffffu, v[j], m);
++            v[j] = (lane & m) ? other - v[j] : v[j] + other;
++        }
++    }
++}
++
++// The loader validates both binary16 factors before any kernel is enqueued.
++// Integer significands keep halfway cases exact through the final BF16 rounding.
++__device__ __forceinline__ unsigned short ergo_grid_bf16(long long sum, unsigned u, unsigned v) {
++    const int eu = (u >> 10) & 31, ev = (v >> 10) & 31;
++    const unsigned mu = (u & 1023u) + (eu ? 1024u : 0u);
++    const unsigned mv = (v & 1023u) + (ev ? 1024u : 0u);
++    const unsigned long long mag = (unsigned long long)(sum < 0 ? -sum : sum) * mu * mv;
++    if (!mag) return 0;
++    // mag < 2^55. The code lattice and two normalized transforms contribute
++    // 2^(-17-7), each half contributes 2^(max(e,1)-25). Nonzeros are normal.
++    const unsigned hi = (unsigned)(mag >> 32);
++    const int top = hi ? 63 - __clz(hi) : 31 - __clz((unsigned)mag);
++    const int exp = top + (eu ? eu : 1) + (ev ? ev : 1) - 74;
++    const int shift = top - 7;
++    unsigned mant;
++    if (shift > 0) {
++        const unsigned long long mid = 1ull << (shift - 1);
++        const unsigned long long rem = mag & ((mid << 1) - 1);
++        mant = (unsigned)(mag >> shift);
++        mant += (rem > mid || (rem == mid && (mant & 1u)));
++    } else {
++        mant = (unsigned)mag << (-shift);
++    }
++    const unsigned sign = ((u ^ v) & 0x8000u) ^ (sum < 0 ? 0x8000u : 0u);
++    // A rounded significand of 256 carries into the exponent.
++    return (unsigned short)(sign | (((exp + 126) << 7) + mant));
++}
++
+ template <int K2>
+-__device__ __forceinline__ void ergo_exl3_mul1_unpack_k_body(
+-    const uint32_t* __restrict__ T, const half* __restrict__ suh, half* __restrict__ W_tmp, int K, int N) {
++__device__ __forceinline__ void ergo_exl3_mul1_grid_k_body(
++    const uint32_t* __restrict__ T, int* __restrict__ W_tmp, int K, int N) {
+     constexpr int TW = tf_exl3::tile_words<K2>(), LW = tf_exl3::lane_words<K2>();
+     const int nt = blockIdx.x, kb = blockIdx.y;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int kt = kb * 8 + warp;
+     const int n_tiles = N >> 4;
+-    __shared__ float smem[128][17];
++    __shared__ int smem[128][17];
+     uint32_t w[LW];
+     tf_exl3::ldg_lane_words<K2>(T + ((size_t)kt * n_tiles + nt) * TW, lane, w);
+     uint32_t b[2][2];
+@@ -4107,69 +4153,62 @@
+     for (int j = 0; j < 8; ++j) {
+         const uint32_t v = b[j >> 2][(j >> 1) & 1];
+         const unsigned short h = (j & 1) ? (unsigned short)(v >> 16) : (unsigned short)(v & 0xffffu);
+-        smem[warp * 16 + tf_exl3::value_row(lane, j)][tf_exl3::value_col(lane, j)] = __half2float(__ushort_as_half(h));
++        const int units = (int)(__half2float(__ushort_as_half(h)) * 131072.0f);
++        smem[warp * 16 + tf_exl3::value_row(lane, j)][tf_exl3::value_col(lane, j)] = units;
+     }
+     __syncthreads();
+     const int k_base = kb * 128 + 4 * lane;
+-    const uint2 su_raw = *reinterpret_cast<const uint2*>(suh + k_base);
+-    const half* sup = reinterpret_cast<const half*>(&su_raw);
+-    const float suf[4] = {
+-        tf_exl3::HAD_SCALE * __half2float(sup[0]),
+-        tf_exl3::HAD_SCALE * __half2float(sup[1]),
+-        tf_exl3::HAD_SCALE * __half2float(sup[2]),
+-        tf_exl3::HAD_SCALE * __half2float(sup[3]),
+-    };
+ #pragma unroll
+     for (int ci = 0; ci < 2; ++ci) {
+         const int col = warp * 2 + ci;
+-        float v[4] = {
++        int v[4] = {
+             smem[4 * lane + 0][col],
+             smem[4 * lane + 1][col],
+             smem[4 * lane + 2][col],
+             smem[4 * lane + 3][col],
+         };
+-        tf_exl3::fwht128(v, lane);
++        ergo_grid_fwht(v, lane);
+         const int n_col = nt * 16 + col;
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+-            W_tmp[(size_t)(k_base + j) * N + n_col] = __float2half_rn(v[j] * suf[j]);
++            W_tmp[(size_t)(k_base + j) * N + n_col] = v[j];
+         }
+     }
+ }
+
+-extern "C" __global__ void __launch_bounds__(256) ergo_exl3_mul1_unpack_k6(
+-    const uint32_t* __restrict__ T, const half* __restrict__ suh, half* __restrict__ W_tmp, int K, int N) {
+-    ergo_exl3_mul1_unpack_k_body<6>(T, suh, W_tmp, K, N);
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_mul1_grid_k6(
++    const uint32_t* __restrict__ T, int* __restrict__ W_tmp, int K, int N) {
++    ergo_exl3_mul1_grid_k_body<6>(T, W_tmp, K, N);
+ }
+-extern "C" __global__ void __launch_bounds__(256) ergo_exl3_mul1_unpack_k8(
+-    const uint32_t* __restrict__ T, const half* __restrict__ suh, half* __restrict__ W_tmp, int K, int N) {
+-    ergo_exl3_mul1_unpack_k_body<8>(T, suh, W_tmp, K, N);
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_mul1_grid_k8(
++    const uint32_t* __restrict__ T, int* __restrict__ W_tmp, int K, int N) {
++    ergo_exl3_mul1_grid_k_body<8>(T, W_tmp, K, N);
+ }
+-extern "C" __global__ void __launch_bounds__(256) ergo_exl3_mul1_unpack_k10(
+-    const uint32_t* __restrict__ T, const half* __restrict__ suh, half* __restrict__ W_tmp, int K, int N) {
+-    ergo_exl3_mul1_unpack_k_body<10>(T, suh, W_tmp, K, N);
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_mul1_grid_k10(
++    const uint32_t* __restrict__ T, int* __restrict__ W_tmp, int K, int N) {
++    ergo_exl3_mul1_grid_k_body<10>(T, W_tmp, K, N);
+ }
+-extern "C" __global__ void __launch_bounds__(256) ergo_exl3_mul1_unpack_k12(
+-    const uint32_t* __restrict__ T, const half* __restrict__ suh, half* __restrict__ W_tmp, int K, int N) {
+-    ergo_exl3_mul1_unpack_k_body<12>(T, suh, W_tmp, K, N);
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_mul1_grid_k12(
++    const uint32_t* __restrict__ T, int* __restrict__ W_tmp, int K, int N) {
++    ergo_exl3_mul1_grid_k_body<12>(T, W_tmp, K, N);
+ }
+
+-extern "C" __global__ void __launch_bounds__(256) ergo_exl3_mul1_rot_n_transpose(
+-    const half* __restrict__ W_tmp, const half* __restrict__ svh, __nv_bfloat16* __restrict__ W_out, int K, int N) {
++extern "C" __global__ void __launch_bounds__(256) ergo_exl3_mul1_grid_transpose(
++    const int* __restrict__ W_tmp, const half* __restrict__ suh, const half* __restrict__ svh,
++    __nv_bfloat16* __restrict__ W_out, int K, int N) {
+     const int nb = blockIdx.x;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int k = blockIdx.y * 8 + warp;
+     if (k >= K) return;
+     const int n_base = nb * 128 + 4 * lane;
+-    const uint2 raw = *reinterpret_cast<const uint2*>(W_tmp + (size_t)k * N + n_base);
+-    const half* hp = reinterpret_cast<const half*>(&raw);
+-    float v[4] = {__half2float(hp[0]), __half2float(hp[1]), __half2float(hp[2]), __half2float(hp[3])};
+-    tf_exl3::fwht128(v, lane);
+-    const uint2 sv_raw = *reinterpret_cast<const uint2*>(svh + n_base);
+-    const half* svp = reinterpret_cast<const half*>(&sv_raw);
++    const int4 raw = *reinterpret_cast<const int4*>(W_tmp + (size_t)k * N + n_base);
++    long long v[4] = {raw.x, raw.y, raw.z, raw.w};
++    ergo_grid_fwht(v, lane);
++    const unsigned u = __half_as_ushort(suh[k]);
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) {
+-        W_out[(size_t)(n_base + j) * K + k] = __float2bfloat16_rn(v[j] * tf_exl3::HAD_SCALE * __half2float(svp[j]));
++        const unsigned h = __half_as_ushort(svh[n_base + j]);
++        W_out[(size_t)(n_base + j) * K + k] = __ushort_as_bfloat16(ergo_grid_bf16(v[j], u, h));
+     }
+ }
+
+--- a/zig/src/families/ergo/init_guard.zig
++++ b/zig/src/families/ergo/init_guard.zig
+@@ -23,6 +23,15 @@
+     if (k == 0 or n == 0 or k % 128 != 0 or n % 128 != 0) return error.UnsupportedDenseTile;
+ }
+
++/// Reject non-finite binary16 diagonals before dequantization. Q8 conversion
++/// can otherwise turn invalid weights into apparently valid integer codes.
++pub fn denseScales(bytes: []const u8, count: usize) !void {
++    if (count == 0 or bytes.len % 2 != 0 or bytes.len / 2 != count) return error.BadDenseScale;
++    for (0..count) |i| {
++        if ((bytes[2 * i + 1] & 0x7c) == 0x7c) return error.BadDenseScale;
++    }
++}
++
+ const TestDriver = struct {
+     fail_at: usize,
+     allocated: usize = 0,
+@@ -76,3 +85,15 @@
+         try std.testing.expectError(error.UnsupportedDenseTile, denseTiles(n, 8192));
+     }
+ }
++
++test "dense loader rejects malformed scales before either transform or Q8 projection" {
++    const t = std.testing;
++    const ok = [_]u8{ 0, 0, 0, 128, 1, 0, 255, 123, 255, 251 };
++    try denseScales(&ok, 5);
++    try t.expectError(error.BadDenseScale, denseScales(&ok, 6));
++    try t.expectError(error.BadDenseScale, denseScales(ok[1..], 4));
++    try t.expectError(error.BadDenseScale, denseScales(&.{}, 0));
++    for ([_]u8{ 124, 126, 127, 252, 254, 255 }) |hi| {
++        try t.expectError(error.BadDenseScale, denseScales(&.{ 0, 60, 0, hi }, 2));
++    }
++}
+--- a/zig/src/families/ergo/load.zig
++++ b/zig/src/families/ergo/load.zig
+@@ -960,6 +960,11 @@
+     // Publish the final pointer and scale uploads before a non-blocking
+     // inference stream can consume them, even on the no-drafter path.
+     try cuda.Stream.borrowed(d, null).synchronize();
++    if (deq.completed_dense > 0) {
++        std.log.info("ergo dense: rank {d}/{d} mul1_grid=17 transform=128 rounding=bf16_rne matrices={d}", .{
++            rank, world, deq.completed_dense,
++        });
++    }
+     std.log.info("ergo target QKV: rank={d} global_bf16={d} local_q8={d} local_bf16={d}", .{
+         rank, qkv.global_bf16, qkv.local_q8, qkv.local_bf16,
+     });
+@@ -1312,6 +1317,7 @@
+ }
+
+ const GpuExl3Dequant = struct {
++    completed_dense: usize = 0,
+     d: *const cuda.Driver,
+     gpa: std.mem.Allocator,
+     inited: bool = false,
+@@ -1341,11 +1347,11 @@
+         // Pageable cuMemcpyHtoD_v2 may return before DMA completes. Keep the
+         // unpack kernels on that same default stream and fence once per chunk.
+         g.stream = cuda.Stream.borrowed(g.d, null);
+-        g.f_unpack_k6 = try g.mod.function("ergo_exl3_mul1_unpack_k6");
+-        g.f_unpack_k8 = try g.mod.function("ergo_exl3_mul1_unpack_k8");
+-        g.f_unpack_k10 = try g.mod.function("ergo_exl3_mul1_unpack_k10");
+-        g.f_unpack_k12 = try g.mod.function("ergo_exl3_mul1_unpack_k12");
+-        g.f_rot_n_t = try g.mod.function("ergo_exl3_mul1_rot_n_transpose");
++        g.f_unpack_k6 = try g.mod.function("ergo_exl3_mul1_grid_k6");
++        g.f_unpack_k8 = try g.mod.function("ergo_exl3_mul1_grid_k8");
++        g.f_unpack_k10 = try g.mod.function("ergo_exl3_mul1_grid_k10");
++        g.f_unpack_k12 = try g.mod.function("ergo_exl3_mul1_grid_k12");
++        g.f_rot_n_t = try g.mod.function("ergo_exl3_mul1_grid_transpose");
+         g.f_bf16_q8 = try g.mod.function("ergo_bf16_to_q8");
+         g.inited = true;
+     }
+@@ -1379,6 +1385,8 @@
+         const K = st.k;
+         const N = st.n;
+         try init_guard.denseTiles(K, N);
++        try init_guard.denseScales(st.suh.?, K);
++        try init_guard.denseScales(st.svh.?, N);
+         try g.ensureInit();
+         const k2 = st.k2;
+         const f_unpack = switch (k2) {
+@@ -1401,7 +1409,8 @@
+         const kt_tot = K / 16;
+         const nt_tot = N / 16;
+         const tile_bytes = @as(usize, k2) * 16;
+-        const max_n_chunk: usize = 8192;
++        // Keep the previous workspace ceiling despite using four bytes per entry.
++        const max_n_chunk: usize = 4096;
+         var n0: usize = 0;
+         while (n0 < N) {
+             const nc: usize = @min(max_n_chunk, N - n0);
+@@ -1423,13 +1432,12 @@
+             }
+             const d_svh_ptr = try g.ensureBuf(&g.d_svh, nc * 2);
+             try g.d.check(g.d.api.cuMemcpyHtoD_v2(d_svh_ptr, svh.ptr + n0 * 2, nc * 2), "exl3 dense svh");
+-            const d_tmp_ptr = try g.ensureBuf(&g.d_tmp, K * nc * 2);
++            const d_tmp_ptr = try g.ensureBuf(&g.d_tmp, K * nc * @sizeOf(i32));
+             const d_bf16_ptr = if (use_q8) try g.ensureBuf(&g.d_bf16, nc * K * 2) else (out_ptr + n0 * K * 2);
+
+             {
+                 var a: cuda.Args = .{};
+                 a.add(d_tr_ptr);
+-                a.add(d_suh_ptr);
+                 a.add(d_tmp_ptr);
+                 a.add(@as(i32, @intCast(K)));
+                 a.add(@as(i32, @intCast(nc)));
+@@ -1441,6 +1449,7 @@
+             {
+                 var a: cuda.Args = .{};
+                 a.add(d_tmp_ptr);
++                a.add(d_suh_ptr);
+                 a.add(d_svh_ptr);
+                 a.add(d_bf16_ptr);
+                 a.add(@as(i32, @intCast(K)));
+@@ -1465,6 +1474,7 @@
+             try g.stream.synchronize();
+             n0 += nc;
+         }
++        g.completed_dense += 1;
+         return .{
+             .ptr = out_ptr,
+             .scale = scale_ptr,
