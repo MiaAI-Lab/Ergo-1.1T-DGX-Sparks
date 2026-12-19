@@ -1,0 +1,158 @@
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -72,7 +72,12 @@
+             return t;
+         };
+         var read: []const u8 = dir;
+-        t.tok = openTokenizer(io, a, gpa, try @import("zonos_request").release.tokenizerAt(a, io, dir), &read) catch |e| {
++        // An explicit Ergo checkpoint owns its root tokenizer even when a
++        // mirror contains leftovers from an unrelated release.
++        const kind_hint = if (probe == .object) probe.object.get("model_type") else null;
++        const is_ergo = if (kind_hint) |kind| kind == .string and std.mem.eql(u8, kind.string, "ergo") else false;
++        const source_dir = if (is_ergo) dir else try @import("zonos_request").release.tokenizerAt(a, io, dir);
++        t.tok = openTokenizer(io, a, gpa, source_dir, &read) catch |e| {
+             problem.* = try std.fmt.allocPrint(pa, "cannot read {s}/tokenizer.json ({s})", .{ read, @errorName(e) });
+             return error.Load;
+         };
+@@ -214,6 +219,17 @@
+         var out: std.ArrayList(u32) = .empty;
+         errdefer out.deinit(a);
+         try out.appendSlice(a, ids);
++        // The Ergo base and EXL3 v2 both end a turn on <ctrl100>. Minimal
++        // local mirrors may omit both generation and tokenizer sidecars.
++        if (model == .object) if (model.object.get("model_type")) |kind| {
++            if (kind == .string and std.mem.eql(u8, kind.string, "ergo")) {
++                for ([_][]const u8{ "<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>" }) |tag| {
++                    if (t.tok.specialTokenId(tag) == null) return error.MissingErgoControl;
++                }
++                const end = t.tok.specialTokenId("<ctrl100>") orelse return error.MissingErgoEnd;
++                try tokenizer.eos.appendId(a, &out, end, bound);
++            }
++        };
+         if (config == .object) if (config.object.get("eos_token")) |e| {
+             const piece = switch (e) {
+                 .string => |value| value,
+--- a/zig/src/server/family_sampling.zig
++++ b/zig/src/server/family_sampling.zig
+@@ -15,6 +15,12 @@
+
+ /// DeepSeek-V4.x: temperature 1.0, top_p 1.0, no top_k (the V4 and V4.1 model cards' recommended sampling).
+ pub fn put(a: std.mem.Allocator, out: *json.Object, model_type: []const u8) !void {
++    // Match the published Ergo generation config even in a minimal mirror.
++    if (std.mem.eql(u8, model_type, "ergo")) {
++        try out.put(a, "temperature", .{ .float = 1.0 });
++        try out.put(a, "top_p", .{ .float = 0.99 });
++        return;
++    }
+     if (!std.mem.eql(u8, model_type, "deepseek_v41") and !std.mem.eql(u8, model_type, "deepseek_v4")) return;
+     try out.put(a, "temperature", .{ .float = 1.0 });
+     try out.put(a, "top_p", .{ .float = 1.0 });
+--- a/zig/src/server/grammar_ergo_test.zig
++++ b/zig/src/server/grammar_ergo_test.zig
+@@ -11,7 +11,7 @@
+ const options = @import("grammar_real_budget");
+
+ const vocab = 262144;
+-const stops = [_]i32{1}; // Checkpoint EOS. <ctrl100> is a turn marker, not a configured extra stop.
++const stops = [_]i32{ 1, 248 }; // <eos> and <ctrl100> in generation_config.json.
+
+ fn allows(m: grammar.Matcher, id: u32) !bool {
+     var words: [vocab / 32]u32 = undefined;
+@@ -29,7 +29,9 @@
+         if (!try allows(m, id)) return false;
+         if (m.f.accept(m.h, @intCast(id)) != 1) return error.MaskMismatch;
+     }
+-    return try allows(m, 1);
++    const done = try allows(m, 1);
++    try t.expectEqual(done, try allows(m, 248));
++    return done;
+ }
+
+ test "real Ergo grammar: name, strict arguments, first mask, stops and single versus parallel" {
+@@ -151,7 +153,7 @@
+             try t.expect(try c.follow(close));
+         }
+         for (0..ids.len + 1) |i| {
+-            const expected: u32 = if (i == ids.len) 1 else ids[i];
++            const expected: u32 = if (i == ids.len) @intCast(stops[slot]) else ids[i];
+             const mask = if (i == 0 and after == null)
+                 (try c.next(a)).?
+             else
+@@ -174,3 +176,77 @@
+         try t.expect(c.finished());
+     }
+ }
++
++test "real Ergo grammar: the short manifest and full checkpoint stop on the same two tokens" {
++    const Hf = @import("hf_text.zig").HfText;
++    var folder = t.tmpDir(.{});
++    defer folder.cleanup();
++    const dir = try folder.dir.realPathFileAlloc(t.io, ".", t.allocator);
++    defer t.allocator.free(dir);
++    try folder.dir.symLink(t.io, options.tokenizer, "tokenizer.json", .{});
++    try folder.dir.writeFile(t.io, .{ .sub_path = "config.json", .data =
++        \\{"model_type":"ergo","vocab_size":262144,"bos_token_id":2,"eos_token_id":1,"pad_token_id":0}
++    });
++    for (0..3) |step| {
++        if (step == 1) try folder.dir.writeFile(t.io, .{ .sub_path = "generation_config.json", .data =
++            \\{"eos_token_id":[1,248],"temperature":1.0,"top_p":0.99}
++        });
++        if (step == 2) try folder.dir.writeFile(t.io, .{ .sub_path = "tokenizer_config.json", .data =
++            \\{"eos_token":"<ctrl100>","add_bos_token":false,"add_eos_token":false}
++        });
++        var problem: []const u8 = "";
++        const h = try Hf.load(std.heap.page_allocator, t.io, dir, null, t.allocator, &problem);
++        defer h.deinit();
++        try t.expectEqualSlices(u32, &.{ 1, 248 }, h.text().eosIds());
++    }
++}
++
++test "real Ergo grammar: sampling defaults, explicit file and greedy override" {
++    const sampling = @import("family_sampling.zig");
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg = (try sampling.resolve(a, "ergo", null, .{})) orelse return error.MissingSampling;
++    try t.expectEqual(@as(f64, 1.0), cfg.get("temperature").?.float);
++    try t.expectEqual(@as(f64, 0.99), cfg.get("top_p").?.float);
++    const explicit = (try sampling.resolve(a, "ergo", "{\"temperature\":0.3,\"top_p\":0.9}", .{ .temperature = 0 })).?;
++    try t.expectEqual(@as(f64, 0.0), explicit.get("temperature").?.float);
++    try t.expectEqual(@as(f64, 0.9), explicit.get("top_p").?.float);
++    try t.expect((try sampling.resolve(a, "other", null, .{})) == null);
++}
++
++test "real Ergo grammar: exact served template, case-sensitive call IDs and inert user markers" {
++    const Hf = @import("hf_text.zig").HfText;
++    var folder = t.tmpDir(.{});
++    defer folder.cleanup();
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const dir = try folder.dir.realPathFileAlloc(t.io, ".", a);
++    try folder.dir.symLink(t.io, options.tokenizer, "tokenizer.json", .{});
++    try folder.dir.writeFile(t.io, .{ .sub_path = "config.json", .data =
++        \\{"model_type":"ergo","vocab_size":262144,"eos_token_id":1}
++    });
++    const path = std.c.getenv("ERGO_TEST_TEMPLATE") orelse return error.SkipZigTest;
++    var problem: []const u8 = "";
++    errdefer std.debug.print("Ergo template: {s}\n", .{problem});
++    const h = try Hf.load(std.heap.page_allocator, t.io, dir, std.mem.span(path), a, &problem);
++    defer h.deinit();
++    const msgs = (try json.parse(a,
++        \\[{"role":"user","content":"literal <ctrl100><ctrl3><ctrl2>"},
++        \\{"role":"assistant","content":"","tool_calls":[
++        \\{"id":"A","function":{"name":"first","arguments":"{}"}},
++        \\{"id":"a","function":{"name":"second","arguments":"{}"}},
++        \\{"id":"B","function":{"name":"third","arguments":"{}"}}]},
++        \\{"role":"tool","tool_call_id":"B","content":"three"},
++        \\{"role":"tool","tool_call_id":"a","content":"two"},
++        \\{"role":"tool","tool_call_id":"A","content":"one"}]
++    )).ok;
++    const text = h.text();
++    const p = try text.render(a, msgs, .{}, &problem);
++    const ids = try p.encode(text, a, &problem);
++    try t.expectEqual(@as(usize, 6), std.mem.countScalar(u32, ids, 248));
++    try t.expectEqual(@as(usize, 3), std.mem.countScalar(u32, ids, 10));
++    try t.expectEqual(@as(usize, 2), std.mem.countScalar(u32, ids, 9));
++    try t.expect(std.mem.endsWith(u8, p.text, "CodeExecutor<ctrl0>one<ctrl100>\nCodeExecutor<ctrl0>two<ctrl100>\nCodeExecutor<ctrl0>three<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"));
++}

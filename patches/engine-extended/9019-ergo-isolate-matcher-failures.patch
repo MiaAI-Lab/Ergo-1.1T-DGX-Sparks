@@ -1,0 +1,276 @@
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -305,6 +305,7 @@
+             .idle_flush = if (l.prefixes.enabled) .{ .ctx = l, .run = flushPrefix } else null,
+             .first_before_draft = true,
+             .lazy_tree = true,
++            .isolate_grammar_errors = l.structured,
+             .vtable = if (l.structured) &structured_table else &plain_table,
+         };
+     }
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -100,6 +100,8 @@
+     penalties: bool = false,
+     /// Defer `vtable.tree` to `windows.plan()` (preserves async_draft overlap across rounds).
+     lazy_tree: bool = false,
++    /// A stream with its own matcher and no drafts can fail without aborting its siblings.
++    isolate_grammar_errors: bool = false,
+     /// Prompt fill gives the same tokens at any chunk cut, so --decode-share may cap its chunk rows; wrappers copy it.
+     chunk_invariant: bool = false,
+     /// Whether image requests may run a background warm prefill; wrappers preserve the target policy.
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -209,7 +209,8 @@
+         const a = e.arena.allocator();
+         var plans = [_]Plan{try win.plan(e, s, copied)};
+         if (plans[0].kind == .head and (e.cfg.node_probabilities or e.trim != null or lone_costs.enabled(e, plans[0]))) try win.allocate(e, &plans);
+-        try win.constrain(e, &plans[0]);
++        if (!try @import("grammar_window.zig").constrainOne(e, &plans[0]))
++            return .{ .rows = 0, .keep = 0, .got = &.{} };
+         const plan = plans[0];
+         const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null and s.grammar == null;
+         const windows = [_]be.Window{try win.build(e, plan, early)};
+@@ -366,7 +367,13 @@
+             committed_rows = try a.alloc(LogRow, committed.items.len);
+             for (committed_rows, committed.items, path[0..committed.items.len]) |*r, t, row| r.* = rows_lp[row].forToken(t);
+         }
+-        const landed = try s.commit(e.gpa, committed.items, committed_rows);
++        const landed = s.commit(e.gpa, committed.items, committed_rows) catch |err| blk: {
++            // A single-row matcher that errored accepted no token. Follow the
++            // existing rejected-token path without publishing the candidate.
++            if (rows == 1 and @import("grammar_window.zig").failedLocally(e.backend.isolate_grammar_errors, s, err))
++                break :blk @as(usize, 0);
++            return err;
++        };
+         const got = committed.items[0..landed];
+         if (s.finished and got.len < path.len) path = path[0 .. got.len + 1];
+         const keep = path.len;
+--- a/zig/src/core/lanes/grammar_parallel_test.zig
++++ b/zig/src/core/lanes/grammar_parallel_test.zig
+@@ -396,3 +396,161 @@
+     try t.expectEqual(@as(usize, 0), threaded.engine.activeCount());
+     for (0..6) |i| try t.expectEqual(serial.classes[i].at, threaded.classes[i].at);
+ }
++
++const BrokenGrammar = struct {
++    fn dead(_: *anyopaque, words: []u32) anyerror!void {
++        @memset(words, 0);
++    }
++    fn refused(_: *anyopaque, _: []u32) anyerror!void {
++        return error.Grammar;
++    }
++    fn fault(_: *anyopaque, _: []u32) anyerror!void {
++        return error.OutOfMemory;
++    }
++    fn accept(_: *anyopaque, _: u32) anyerror!bool {
++        return error.Grammar;
++    }
++};
++
++fn twoLanes(f: *Mixed, left: usize, right: usize) !void {
++    try f.init(true);
++    for (&f.streams, 0..) |*s, i| if (i != left and i != right) {
++        f.engine.discard(s);
++    };
++    try t.expectEqual(2, f.engine.activeCount());
++}
++
++test "grammar parallel: opt-in isolates a failed mask before or after its sibling, then frees only that slot" {
++    for ([_]usize{ 0, 1 }) |bad| for ([_]bool{ false, true }) |other_mask| {
++        var f: Mixed = .{};
++        const other: usize = if (other_mask) 1 - bad else 7;
++        try twoLanes(&f, bad, other);
++        defer f.deinit();
++        f.engine.backend.isolate_grammar_errors = true;
++        var v = f.constraints[bad].rules.vtable.*;
++        v.fill = if (bad == 0) BrokenGrammar.dead else BrokenGrammar.refused;
++        f.constraints[bad].rules.vtable = &v;
++        const failed = &f.streams[bad];
++        const live = &f.streams[other];
++        // The fake plain target queues a second token at open. The shared
++        // scheduler lands that inflight token before selecting the windows.
++        const expected = live.emitted().len + 1 + @as(usize, @intFromBool(live.inflight != null));
++        try f.engine.step();
++        try t.expect(failed.finished and failed.reason == .@"error" and failed.problem.len > 0);
++        try t.expectEqual(1, failed.emitted().len);
++        try t.expect(f.target.cache(failed) == null);
++        try t.expectEqual(1, f.target.last_rows);
++        try t.expectEqual(expected, live.emitted().len);
++        try t.expect(f.target.cache(live) != null);
++        try t.expectEqual(other_mask, f.mask_lengths[other] != 0);
++        try t.expectEqual(1, f.engine.activeCount());
++        while (f.engine.activeCount() > 0) try f.engine.step();
++        try t.expect(live.reason == .length or live.reason == .stop);
++        try t.expect(f.target.cache(live) == null);
++    };
++}
++
++test "grammar parallel: all masks dead releases both lanes without an empty verify" {
++    var f: Mixed = .{};
++    try twoLanes(&f, 0, 1);
++    defer f.deinit();
++    f.engine.backend.isolate_grammar_errors = true;
++    var v = f.constraints[0].rules.vtable.*;
++    v.fill = BrokenGrammar.dead;
++    for (f.constraints[0..2]) |*c| c.rules.vtable = &v;
++    try f.engine.step();
++    try t.expectEqual(0, f.engine.activeCount());
++    try t.expectEqual(0, f.target.rounds);
++    for (f.streams[0..2]) |*s| {
++        try t.expectEqual(.@"error", s.reason);
++        try t.expect(f.target.cache(s) == null);
++    }
++}
++
++test "grammar parallel: isolation leaves other backends and allocation or device failures alone" {
++    for ([_]bool{ false, true }) |enabled| {
++        var f: Mixed = .{};
++        try twoLanes(&f, 0, 7);
++        defer f.deinit();
++        f.engine.backend.isolate_grammar_errors = enabled;
++        var v = f.constraints[0].rules.vtable.*;
++        v.fill = if (enabled) BrokenGrammar.fault else BrokenGrammar.dead;
++        f.constraints[0].rules.vtable = &v;
++        try t.expectError(if (enabled) error.OutOfMemory else error.GrammarDeadEnd, f.engine.step());
++        try t.expectEqual(2, f.engine.activeCount());
++    }
++    var f: Mixed = .{};
++    try twoLanes(&f, 0, 7);
++    defer f.deinit();
++    f.engine.backend.isolate_grammar_errors = true;
++    f.target.fail_round = 1;
++    try t.expectError(error.GpuFailed, f.engine.step());
++}
++
++test "grammar parallel: a matcher error accepting the verified token does not publish that token or fail the sibling" {
++    var f: Mixed = .{};
++    try twoLanes(&f, 0, 7);
++    defer f.deinit();
++    f.engine.backend.isolate_grammar_errors = true;
++    var v = f.constraints[0].rules.vtable.*;
++    const live = &f.streams[7];
++    const expected = live.emitted().len + 1 + @as(usize, @intFromBool(live.inflight != null));
++    v.accept = BrokenGrammar.accept;
++    f.constraints[0].rules.vtable = &v;
++    try f.engine.step();
++    try t.expectEqual(1, f.engine.activeCount());
++    try t.expectEqual(.@"error", f.streams[0].reason);
++    try t.expectEqual(1, f.streams[0].emitted().len);
++    try t.expect(f.target.cache(&f.streams[0]) == null);
++    try t.expectEqual(2, f.target.last_rows);
++    try t.expectEqual(expected, live.emitted().len);
++}
++
++test "grammar parallel: a paused sibling survives a lone window with no permitted tokens" {
++    var f: Mixed = .{};
++    try twoLanes(&f, 0, 1);
++    defer f.deinit();
++    f.engine.backend.isolate_grammar_errors = true;
++    var v = f.constraints[0].rules.vtable.*;
++    v.fill = BrokenGrammar.dead;
++    f.constraints[0].rules.vtable = &v;
++    const paused = &f.streams[1];
++    paused.paused = true;
++    try f.engine.step();
++    try t.expectEqual(.@"error", f.streams[0].reason);
++    try t.expectEqual(1, f.engine.activeCount());
++    try t.expectEqual(0, f.target.rounds);
++    try t.expect(f.target.cache(paused) != null);
++    paused.paused = false;
++    while (f.engine.activeCount() > 0) try f.engine.step();
++    try t.expectEqual(.stop, paused.reason);
++}
++
++test "grammar parallel: a dead sibling leaves the draft path's token sequence unchanged" {
++    var cfg = try et.model();
++    defer cfg.deinit(t.allocator);
++    var target: fake.Fake = .{ .gpa = t.allocator };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var e = Engine.init(t.allocator, &cfg, target.backend(), clock.clock());
++    defer e.deinit();
++    e.backend.isolate_grammar_errors = true;
++    var classes: et.Classes = .{};
++    var c = grammar.Constraint.init(classes.rules(), (fake.vocab + 31) / 32, null);
++    var bad = try sm.Stream.init(t.allocator, .{ .id = "bad", .prompt = &et.p1, .max_new = 16, .grammar = &c, .drafts = false });
++    defer bad.deinit(t.allocator);
++    try e.addStream(&bad);
++    var v = c.rules.vtable.*;
++    v.fill = BrokenGrammar.dead;
++    c.rules.vtable = &v;
++    var good = try sm.Stream.init(t.allocator, .{ .id = "good", .prompt = &et.p2, .max_new = 16, .drafts = true });
++    defer good.deinit(t.allocator);
++    try e.addStream(&good);
++    while (e.activeCount() > 0) try e.step();
++    try t.expectEqual(.@"error", bad.reason);
++    try t.expectEqual(.length, good.reason);
++    try t.expect(good.drafted > 0);
++    for (good.emitted(), et.p2.len..) |token, pos| {
++        try t.expectEqual(fake.next(good.context.items[0..pos], null, pos), token);
++    }
++}
+--- a/zig/src/core/lanes/grammar_window.zig
++++ b/zig/src/core/lanes/grammar_window.zig
+@@ -59,6 +59,29 @@
+     }
+     if (p.kind != .forced and w.rows.len == 1) p.kind = if (w.extra.len > 0) .grammar else .none;
+ }
++/// Opted-in backends give each non-drafted stream a private matcher. Only
++/// matcher failures are local. Allocation, held-row and target errors still
++/// unwind the round. The usual sweep releases the slot on the owner thread.
++pub fn failedLocally(enabled: bool, s: *@import("stream.zig").Stream, err: anyerror) bool {
++    if (!enabled or s.grammar == null or s.drafts) return false;
++    s.problem = switch (err) {
++        error.GrammarDeadEnd => "the reply's grammar allows no next token",
++        error.Grammar => "the reply's grammar matcher failed",
++        else => return false,
++    };
++    s.finished = true;
++    s.reason = .@"error";
++    return true;
++}
++
++pub fn constrainOne(e: anytype, p: anytype) !bool {
++    constrain(e, p) catch |err| {
++        if (p.count() == 0 and failedLocally(e.backend.isolate_grammar_errors, p.stream, err)) return false;
++        return err;
++    };
++    return true;
++}
++
+ pub fn constrain(e: anytype, p: anytype) !void {
+     if (p.stream.grammar == null) return;
+     const prepared = try prepare(e, p);
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -38,7 +38,18 @@
+     if (calibration) {
+         for (plans) |*p| try @import("window_cut.zig").prefix(a, p, 0);
+     } else try win.allocate(e, plans);
+-    try @import("grammar_parallel.zig").constrain(e, plans);
++    if (e.backend.isolate_grammar_errors) {
++        // Compact before building windows, outputs or draft indices. Do not
++        // dispatch an empty verify if every matcher failed in this round.
++        var kept: usize = 0;
++        for (plans, 0..) |*p, i| {
++            if (!try @import("grammar_window.zig").constrainOne(e, p)) continue;
++            if (i != kept) plans[kept] = p.*;
++            kept += 1;
++        }
++        if (kept == 0) return;
++        plans = plans[0..kept];
++    } else try @import("grammar_parallel.zig").constrain(e, plans);
+     var windows = try a.alloc(be.Window, plans.len);
+     var out = try a.alloc(be.Verified, plans.len);
+     var total: u64 = 0;
+@@ -100,7 +111,8 @@
+         };
+     };
+     try e.backend.keep(windows, paths);
+-    if (e.cfg.timed) {
++    // A partial batch no longer matches the width selected for this price trial.
++    if (e.cfg.timed and (!e.backend.isolate_grammar_errors or plans.len == entries.len)) {
+         // the drafts budgets priced past each stream's first are no part of the round's overhead
+         var steps: i64 = 0;
+         for (budgets) |d| steps = if (e.cfg.draft_streams and depth.pricedBatched()) @max(steps, d - 1) else steps + @max(0, d - 1);

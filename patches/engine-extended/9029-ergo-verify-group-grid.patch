@@ -1,0 +1,85 @@
+--- a/zig/src/families/ergo/forward.zig
++++ b/zig/src/families/ergo/forward.zig
+@@ -13,6 +13,7 @@
+ const tp = @import("tp");
+ const config = @import("config.zig");
+ const init_guard = @import("init_guard.zig");
++const attention_groups = @import("attention_groups.zig");
+ const load_ = @import("load.zig");
+ pub const dspark = @import("dspark.zig");
+ const Weights = load_.Weights;
+@@ -6779,7 +6780,7 @@
+                 a.add(local_scale);
+                 try cuda.launch.launch(f_prefill_attn, .{ .grid = .{ .x = u(v.n_kv_heads), .y = u((rows + 15) / 16), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+             } else {
+-                // TensorCore GQA-grouped split-K FP8 decode (R23: wave-balanced local_nch + zero dead CTAs at ab>=1!)
++                // TensorCore GQA-grouped split-K FP8 decode with wave-balanced local_nch.
+                 const local_ck: usize = if (!attn_is_multi) 32 else if (attn_bucket >= 1) (if (attn_grp_tag == 2) 48 else if (attn_grp_tag == 3) 64 else 96) else if (rows >= 8) 96 else LOCAL_CK;
+                 const local_nch: usize = if (!attn_is_multi) 16 else if (attn_bucket >= 1) (if (attn_grp_tag == 2) 12 else if (attn_grp_tag == 3) 8 else 6) else if (rows >= 8) 6 else LOCAL_NCH;
+                 const ck = if (L.is_local) local_ck else ck_global;
+@@ -6811,7 +6812,7 @@
+                     a.add(ci(ck));
+                     a.add(ci(nch));
+                     a.add(local_scale);
+-                    const max_attn_grps: usize = if (!attn_is_multi) 1 else if (attn_bucket >= 1) @min(rows, @as(usize, attn_grp_tag)) else @min(rows, m.slots);
++                    const max_attn_grps = attention_groups.gridY(rows, m.slots, attn_bucket, attn_grp_tag, attn_is_multi);
+                     const use_b10 = (attn_mode_kind == 1);
+                     const vf = if (use_bf16_po)
+                         (if (q5_hoist_b10) m.f_attn_verify_tc_b10_bf16po_qfp8 else m.f_attn_verify_tc_b10_bf16po)
+@@ -8277,6 +8278,7 @@
+             st.tree_mask[i] = if (r.tree_mask != 0) r.tree_mask else ((@as(u32, 1) << @intCast(@min(cur_slot_rows, 16))) - 1);
+             if (cur_slot_rows > max_slot_rows) max_slot_rows = cur_slot_rows;
+         }
++        try attention_groups.validate(max_slot_rows, num_slot_grps, m.slots);
+         try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.ids, &st.ids, rows.len * 8, s.handle), "ergo ids");
+         try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.pos, &st.pos, 512 + rows.len * 4, s.handle), "ergo pos+rope+mask");
+         try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.b.slot, &st.slot, rows.len * 4, s.handle), "ergo slot");
+--- /dev/null
++++ b/zig/src/families/ergo/attention_groups.zig
+@@ -0,0 +1,46 @@
++//! Host-side launch bounds for ergo_attn_build_groups and grouped verification.
++const std = @import("std");
++
++pub inline fn gridY(rows: usize, slots: usize, bucket: u32, tag: u32, multi: bool) usize {
++    if (!multi) return 1;
++    if (bucket >= 1 and tag < 4) return @min(rows, @as(usize, tag));
++    // The short multi tag and long tag 4 each alias multiple group counts.
++    // Size the graph for every replay. Both verify kernels skip gr >= grp_count.
++    return @min(rows, slots);
++}
++
++pub inline fn validate(max_slot_rows: usize, groups: usize, slots: usize) error{BadRows}!void {
++    // Each slot supplies one contiguous window. CUDA splits after 16 rows,
++    // which would invalidate both the host group count and the mask origin.
++    if (max_slot_rows > 16 or groups > slots) return error.BadRows;
++}
++
++test "a four-group long-context capture can replay five to eight groups" {
++    // Same graph key: 10 rows, B10, long context, saturated tag 4.
++    // [3,3,2,2], [2,2,2,2,2], and [2,2,1,1,1,1,1,1] all fit.
++    try std.testing.expectEqual(8, gridY(10, 8, 1, 4, true));
++}
++
++test "both context buckets cover all legal grouped shapes without changing small launches" {
++    for (1..33) |slots| {
++        for (1..slots + 1) |groups| {
++            // Grouped verification always includes at least one multi-row slot.
++            for (groups + 1..@min(36, 16 * groups) + 1) |rows| {
++                const multi = groups > 1;
++                const short = gridY(rows, slots, 0, @intFromBool(multi), multi);
++                try std.testing.expectEqual(if (multi) @min(rows, slots) else 1, short);
++                const long = gridY(rows, slots, 1, @intCast(@min(groups, 4)), multi);
++                try std.testing.expect(long >= groups and long <= @min(rows, slots));
++                if (groups < 4 or slots <= 4) try std.testing.expectEqual(groups, long);
++            }
++        }
++    }
++}
++
++test "reject implicit CUDA group splits and group counts beyond the slot budget" {
++    try validate(1, 2, 2);
++    try validate(16, 1, 1);
++    try validate(16, 2, 2);
++    try std.testing.expectError(error.BadRows, validate(17, 1, 2));
++    try std.testing.expectError(error.BadRows, validate(2, 3, 2));
++}

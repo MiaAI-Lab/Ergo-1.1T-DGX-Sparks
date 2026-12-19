@@ -1,0 +1,184 @@
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -124,11 +124,27 @@
+     return splitThinkingAt(a, full, finished, m, try closeWhere(a, decode, ctx, tokens, close_id));
+ }
+
++/// Ergo opens reasoning in the prompt. Both response fields have strip=false.
++/// A quoted marker or a tool example in reasoning is not an answer boundary.
++fn splitErgo(text: []const u8, finished: bool, close: Close) Split {
++    const tag = ergo_markers.close;
++    const end = switch (close) {
++        .token => |pos| pos,
++        .pending => return .{ .reasoning = text, .answer = "" },
++        .spelled => find(text, tag) orelse {
++            const held = if (finished) 0 else partialTag(text, tag);
++            return .{ .reasoning = text[0 .. text.len - held], .answer = "" };
++        },
++    };
++    if (end > text.len or !std.mem.startsWith(u8, text[end..], tag))
++        return .{ .reasoning = text, .answer = "" };
++    return .{ .reasoning = text[0..end], .answer = text[end + tag.len ..] };
++}
++
+ /// As `splitThinking`, but the close marker is the model's own close token: the reasoning ends at that token's bytes.
+ pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Markers, close: Close) Allocator.Error!Split {
+-    // Ergo's template closes reasoning with <ctrl2> before the first tool.
+-    // A quoted call inside reasoning must stay there, even on an early stop.
+-    const o: Openers = if (isErgo(m)) .{ .calls = &.{}, .leads = &.{} } else openersOf(m);
++    if (isErgo(m)) return splitErgo(full, finished, close);
++    const o = openersOf(m);
+     var text = full;
+     var at: ?usize = switch (close) {
+         .spelled, .pending => null,
+--- a/zig/src/server/ergo_route_test.zig
++++ b/zig/src/server/ergo_route_test.zig
+@@ -22,6 +22,7 @@
+     cut: bool = false,
+     cancelled: bool = false,
+     constrained: bool = false,
++    eos: u32 = 96,
+     fn engine(s: *Stub) api.Engine {
+         return .{ .ctx = s, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
+     }
+@@ -34,7 +35,7 @@
+         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+         sink.event(sink.ctx, id, &.{ .tokens = s.reply[0..1] });
+         sink.event(sink.ctx, id, &.{ .tokens = s.reply[1..] });
+-        if (!s.cut) sink.event(sink.ctx, id, &.{ .tokens = &.{96} });
++        if (!s.cut) sink.event(sink.ctx, id, &.{ .tokens = &.{s.eos} });
+         sink.event(sink.ctx, id, &.{ .finished = .{ .reason = if (s.cancelled) .cancelled else if (s.cut) .length else .stop } });
+     }
+     fn cancel(_: *anyopaque, _: api.Id) void {}
+@@ -59,7 +60,7 @@
+     const a = arena.allocator();
+     var stub: Stub = .{};
+     var text: Text = .{ .form = .unknown };
+-    const lib = try Lib.openModel(262144, &.{1});
++    const lib = try Lib.openModel(262144, &.{ 1, 248 });
+     defer lib.close();
+     var compiler = api.grammar.Compiler{ .f = lib.f, .h = lib.h, .words = 8192 };
+     const srv = try Server.init(t.allocator, t.io, stub.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = true }, null);
+@@ -117,3 +118,79 @@
+         }
+     };
+ }
++
++const Plain = struct {
++    output: []const u8,
++    thinking: bool,
++    content: []const u8 = "",
++    reasoning: []const u8 = "",
++};
++
++/// Read only user-visible fields. A marker or repeated byte on the wire must fail
++/// even when the final non-streaming JSON would have been correct.
++fn readPlain(a: std.mem.Allocator, got: *const Got, stream: bool, c: Plain) !void {
++    var content: std.ArrayList(u8) = .empty;
++    var reasoning: std.ArrayList(u8) = .empty;
++    var stopped = false;
++    const events: []const []const u8 = if (stream) got.events.items else &.{got.body};
++    for (events) |bytes| {
++        const event = (try json.parse(a, bytes)).ok;
++        try t.expect(!event.has("error"));
++        if (event.get("tensorfold")) |meta| try t.expect(!meta.has("reasoning_recovered"));
++        const choices = event.get("choices") orelse continue;
++        if (choices.array.len == 0) continue;
++        const choice = choices.array[0];
++        if (choice.strField("finish_reason")) |r| stopped = std.mem.eql(u8, r, "stop");
++        const msg = choice.get(if (stream) "delta" else "message") orelse continue;
++        if (msg.strField("content")) |x| try content.appendSlice(a, x);
++        if (msg.strField("reasoning_content")) |x| try reasoning.appendSlice(a, x);
++    }
++    try t.expect(stopped);
++    try t.expectEqualStrings(c.content, content.items);
++    try t.expectEqualStrings(c.reasoning, reasoning.items);
++}
++
++fn plainChat(tok: *@import("tokenizer").Tokenizer, c: Plain) !void {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var stub: Stub = .{ .reply = try tok.encode(a, c.output) };
++    var text: @import("think_split_test.zig").Text = .{ .real = tok };
++    const srv = try Server.init(t.allocator, t.io, stub.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = c.thinking }, null);
++    defer srv.deinit();
++    srv.eos = &.{ 1, 248 };
++    try t.expect(@import("reply_text.zig").isErgo(srv.markers));
++    try t.expectEqual(@as(?u32, 9), srv.close_id);
++    for (srv.eos) |eos| for ([_]bool{ false, true }) |stream| {
++        stub.eos = eos;
++        const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"stream\":{},\"max_tokens\":256,\"messages\":[{{\"role\":\"user\",\"content\":\"x\"}}]}}", .{stream});
++        var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
++        var got: Got = .{};
++        defer got.deinit();
++        @import("openai.zig").run(srv, a, got.out(), .{ .conn = &conn }, true, (try json.parse(a, body)).ok);
++        errdefer std.debug.print("Ergo plain reply: eos={d} stream={} status={d}\n", .{ eos, stream, got.status });
++        try readPlain(a, &got, stream, c);
++    };
++}
++
++test "real Ergo route: unclosed reasoning is never a visible answer" {
++    var tok = try @import("tokenizer").loadTokenizer(t.io, std.heap.page_allocator, @import("grammar_real_budget").tokenizer);
++    defer tok.deinit();
++    try plainChat(&tok, .{ .output = "internal notes", .thinking = true, .reasoning = "internal notes" });
++}
++
++test "real Ergo route: quoted Harmony is ordinary output" {
++    var tok = try @import("tokenizer").loadTokenizer(t.io, std.heap.page_allocator, @import("grammar_real_budget").tokenizer);
++    defer tok.deinit();
++    const code = "const marker = \"<|channel|>\";";
++    try plainChat(&tok, .{ .output = code, .thinking = false, .content = code });
++    try plainChat(&tok, .{ .output = "<ctrl2>" ++ code, .thinking = true, .content = code });
++}
++
++test "real Ergo route: preserve newlines, spaces and literal think tag in assistant text" {
++    var tok = try @import("tokenizer").loadTokenizer(t.io, std.heap.page_allocator, @import("grammar_real_budget").tokenizer);
++    defer tok.deinit();
++    const reasoning = "<think>\n why \n ";
++    const code = "\n\n  print(42)\n ";
++    try plainChat(&tok, .{ .output = reasoning ++ "<ctrl2>" ++ code, .thinking = true, .reasoning = reasoning, .content = code });
++}
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -194,13 +194,15 @@
+                 const close = try @import("tool_minimax.zig").closeAfterRewrite(g.a, raw_visible, g.legacyTools(), original_close);
+                 break :blk try reply_text.splitThinkingAt(g.a, text, false, g.srv.markers, close);
+             };
+-            thought = g.streamed_reasoning.after(reply_text.pyStrip(split.reasoning), true); // the whole reply strips it
+-            if (thought.len > 0) try g.streamed_reasoning.set(g.a, reply_text.pyStrip(split.reasoning), thought);
++            const reasoning = if (reply_text.isErgo(g.srv.markers)) split.reasoning else reply_text.pyStrip(split.reasoning);
++            thought = g.streamed_reasoning.after(reasoning, true);
++            if (thought.len > 0) try g.streamed_reasoning.set(g.a, reasoning, thought);
+             answer = split.answer;
+         }
+         answer = try tool_lfm2.dsml(g.a, answer, g.legacyTools(), false); // the answer only, so a call the reasoning mentions is not made
+         const shown = if (g.tools.len > 0 and reply_text.isErgo(g.srv.markers)) ergoProse(answer, false) else if (g.calls != null) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers)) else answer;
+-        const vis = reply_text.heldBack(if (g.srv.info.capability(.reasoning)) reply_text.streamingVisible(shown) else shown, g.calls != null);
++        const harmony = !reply_text.isErgo(g.srv.markers) and g.srv.info.capability(.reasoning);
++        const vis = reply_text.heldBack(if (harmony) reply_text.streamingVisible(shown) else shown, g.calls != null);
+         const copied = @intFromPtr(vis.ptr) >= @intFromPtr(g.hidden.items.ptr) and @intFromPtr(vis.ptr) <= @intFromPtr(g.hidden.items.ptr) + g.hidden.items.len;
+         const delta = g.streamed.after(vis, !copied);
+         if (delta.len > 0) try g.streamed.set(g.a, vis, delta);
+@@ -384,10 +386,10 @@
+             reasoning = if (r.len > 0) r else null;
+         } else if (read) {
+             const split = if (g.recipient) |*r| try r.split(a, text, if (std.mem.eql(u8, reason, "length")) .cut else if (g.stops.matched(raw) != null) .stopped else .ended) else try reply_text.splitThinkingAt(a, text, true, g.srv.markers, close_at.?);
+-            const r = reply_text.pyStrip(split.reasoning);
++            const r = if (reply_text.isErgo(g.srv.markers)) split.reasoning else reply_text.pyStrip(split.reasoning);
+             reasoning = if (r.len > 0) r else null;
+             content = split.answer;
+-        } else if (!g.ergo_constrained and g.srv.info.capability(.reasoning)) {
++        } else if (!reply_text.isErgo(g.srv.markers) and g.srv.info.capability(.reasoning)) {
+             const h = reply_text.parseHarmony(text);
+             content = h.content;
+             reasoning = h.reasoning;
+@@ -396,7 +398,7 @@
+         if (g.ergo_constrained and !try @import("ergo_result.zig").valid(a, content, g.tools, g.required, g.single, g.ergo_response))
+             return cx.fail(.server, "Ergo constrained output failed final validation", .{});
+         // Recovery only when reasoning was asked: no tools, no grammar; the unclosed-think EOS text becomes content.
+-        const recovered = g.recover and g.thinking and reasons and reasoning != null and
++        const recovered = g.recover and !reply_text.isErgo(g.srv.markers) and g.thinking and reasons and reasoning != null and
+             reply_text.pyStrip(content).len == 0 and
+             g.endedOnEos(reason, raw, stopped) and
+             !g.required and m.stats.grammar == null and

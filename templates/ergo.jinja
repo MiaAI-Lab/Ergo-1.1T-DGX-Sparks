@@ -100,7 +100,7 @@
             {%- endif -%}
             {%- set results.messages = results.messages + [result] -%}
         {%- endfor -%}
-        {%- set call_ids = message.tool_calls | selectattr('id', 'defined') | map(attribute='id') | unique | list -%}
+        {%- set call_ids = message.tool_calls | selectattr('id', 'defined') | map(attribute='id') | unique(case_sensitive=true) | list -%}
         {%- for call_id in call_ids -%}
             {%- for result in results.messages if result.tool_call_id == call_id -%}
                 {{- turn(result, state) -}}
