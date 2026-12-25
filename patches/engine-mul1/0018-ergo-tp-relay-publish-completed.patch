@@ -1,0 +1,48 @@
+From: Maciej Kowalik <33423060+koniaik@users.noreply.github.com>
+Subject: [PATCH] ergo: publish the completed sequence from the multirank RoCE kernel
+
+The four-rank relay proxy reads control word 32 (kRoceCompleted) as its
+"consumed" input and refuses to publish sequence s until it is at least
+s-2, which protects the receive slot that s overwrites. Only the host
+consumer wrote that word. tp_roce_multi and roce_fused_epilogue_finish
+advanced the device epoch and stopped there, although kRoceCompleted
+exists for exactly this store and tp_mailbox performs it. With a GPU
+consumer the word never changed, so a relay run stopped after two
+sequences on every rank:
+
+  tp roce proxy: relay rank N: rank N sequence 1 (custody, seen 0): Timeout
+  tp roce: rank N halted: HCA 0 QP ERR; posted 6, completed 6
+
+This adds the store next to the epoch update in both places. Non-relay
+paths do not read the word (only the failure report prints it), so
+nothing changes for them.
+
+Verified on four DGX Spark nodes in a switchless QSFP ring with
+TF_COMM_BACKEND=roce TF_TP_ROCE_RELAY=1 TF_TP_ROCE_FALLBACK=error:
+startup calibration completes, a TP=4 server serves and the recipe's
+quality gates pass (the stock image stops at the first collective).
+Not verified: TF_TP_ROCE_WIRE=shm hosts, worlds other than 4, the
+host-consumer paths beyond the existing tests.
+
+Refs MiaAI-Lab/Ergo-1.1T-DGX-Sparks issue 1.
+
+diff --git a/zig/src/fabric/tp/roce_device.cuh b/zig/src/fabric/tp/roce_device.cuh
+index 664ac5b92d..68be3ecbb1 100644
+--- a/zig/src/fabric/tp/roce_device.cuh
++++ b/zig/src/fabric/tp/roce_device.cuh
+@@ -622,6 +622,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce_multi(RoceArgs a) {
+         }
+         if (last && ok) {
+             st_release_gpu(a.state + kStateEpoch, seq);
++            st_relaxed_sys(a.ctrl + kRoceCompleted, seq);  // the relay proxy's custody (roce_relay.zig) reads this word
+         }
+     }
+ }
+@@ -1156,6 +1157,7 @@ __device__ __forceinline__ void roce_fused_epilogue_finish(const RoceArgs &a, ui
+         }
+         if (last && ok) {
+             st_release_gpu(a.state + kStateEpoch, seq);
++            st_relaxed_sys(a.ctrl + kRoceCompleted, seq);  // as tp_roce_multi: the host sees the last completed seq
+         }
+     }
+ }
