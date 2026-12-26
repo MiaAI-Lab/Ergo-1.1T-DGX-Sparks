@@ -1,0 +1,39 @@
+From: Maciej Kowalik <33423060+koniaik@users.noreply.github.com>
+Subject: [PATCH] ergo: let TF_TP_MASTER name the plan/bootstrap link address
+
+buildTpConfig overwrote the TP config's master with --master, so the
+plan/bootstrap link always ran to the NCCL root address. On a switchless
+ring that address has to be one every rank can reach, which is the LAN
+(switchless.sh picks it there), and the plan link then shares the LAN
+link with everything else. Rank 0 sends a TCP plan frame to every
+follower before each op and the first collective of the op waits for the
+slowest follower, so every decode round pays that link's latency and
+jitter twice.
+
+TF_TP_MASTER already existed as a tp.Config setting; this keeps --master
+from replacing it. Unset, nothing changes. Rank 0 listens on the
+TF_TP_MASTER address and the followers connect to it; NCCL keeps using
+--master / NCCL_COMM_ID.
+
+Verified on four DGX Spark nodes in a switchless QSFP ring: with
+TF_TP_MASTER set to rank 0's address on its cable to rank 1, rank 0 logs
+"tp bootstrap: rank 0 listens on <that address>", all three followers
+join, and NCCL's root stays on the LAN. Decode round time (single stream,
+four prose prompts of 512 tokens, two passes each): 94.3 ms with the plan
+link on WiFi, 84.7 ms with it on the cable, same image and session.
+diff --git a/zig/src/families/ergo/native.zig b/zig/src/families/ergo/native.zig
+index febb9b7523..730f35fcc2 100644
+--- a/zig/src/families/ergo/native.zig
++++ b/zig/src/families/ergo/native.zig
+@@ -2042,7 +2042,10 @@ fn envFloatDefault(name: []const u8, default: f32) f32 {
+ 
+ fn buildTpConfig(o: Options) !tp.Config {
+     var c: tp.Config = tp.Config.parseFor(&envGet, o.tp, o.rank) catch .{ .world = o.tp, .rank = o.rank };
+-    if (o.master) |m| c.master = m;
++    // TF_TP_MASTER names the address of the TP plan/bootstrap link when it differs from the NCCL root (--master).
++    if (envGet("TF_TP_MASTER") == null) {
++        if (o.master) |m| c.master = m;
++    }
+     if (o.master_port != 0) {
+         c.port = o.master_port;
+         c.link_port = o.master_port + 7;

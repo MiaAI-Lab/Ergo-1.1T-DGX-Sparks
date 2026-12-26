@@ -150,8 +150,42 @@ Override via environment variables, `.env`, or `scripts/local.sh` (defaults in [
 | `ERGO_MCG` | `0` | Legacy `mcg` codebook opt-in (`--mcg` or `ERGO_MCG=1`) |
 | `WORKER` / `WORKER2` / `WORKER3` | `spark2` / `spark3` / `spark4` | SSH targets for ranks 1..3 |
 | `MASTER_ADDR` / `NFS_SERVER` | `10.80.0.1` | Head Spark (`spark1`) ConnectX-7 IPv4 address for TP=4 master & NFS |
+| `TP_MASTER` | empty (`MASTER_ADDR`) | Address of the TP plan/bootstrap link when it differs from `MASTER_ADDR` (see [Plan link on a switchless ring](#plan-link-on-a-switchless-ring)) |
 | `SOCKET_IFNAME` / `NCCL_IB_HCA` | `enp1s0f1np1` / `rocep1s0f1,roceP2p1s0f1` | ConnectX-7 network interface & RDMA HCAs (use `f0` names if cabled on port 0) |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | OpenAI-compatible API listen port / address on `spark1` |
+
+---
+
+## Plan link on a switchless ring
+
+`MASTER_ADDR` is the NCCL root, and every rank needs an interface in its subnet, so on a switchless ring it has to be an address the four Sparks share: the LAN. The TP plan/bootstrap link is a separate TCP connection and does not have that constraint. Rank 0 sends a plan frame to every follower before each forward and draft op, the followers block on it, and the first collective of the op waits for the slowest follower, so every decode round pays that link's latency and jitter twice.
+
+To run the plan link on the ring cable instead, set `TP_MASTER` to rank 0's address on its cable to rank 1 (in `scripts/local.sh` or the environment) and make sure every rank can route to that address. NCCL keeps using `MASTER_ADDR`.
+
+```bash
+# scripts/local.sh, ring order spark1 (rank 0) -> spark2 -> spark3 -> spark4
+WORKER=spark2
+WORKER2=spark3
+WORKER3=spark4
+TP_MASTER=10.12.1.1        # rank 0's address on the spark1 <-> spark2 cable
+```
+
+Each rank reaches that address in one hop when it is rank 0's neighbour and in two hops otherwise, because on a ring only the two neighbours own a subnet shared with rank 0. The two-hop ranks need a route through their neighbour, and that neighbour needs to forward:
+
+```bash
+# rank 2 (spark3): reach rank 0 through rank 3, its neighbour towards rank 0
+sudo ip route add 10.12.1.1/32 via <rank 3 address on the spark3 <-> spark4 cable>
+# rank 3 (spark4): forward between the cable to rank 2 and the cable to rank 0
+sudo sysctl -w net.ipv4.ip_forward=1
+sudo iptables -I FORWARD 1 -s <spark3 <-> spark4 subnet> -d 10.12.1.1 -j ACCEPT
+sudo iptables -I FORWARD 1 -s 10.12.1.1 -d <spark3 <-> spark4 subnet> -j ACCEPT
+```
+
+These routes are not persistent; add them to the network configuration or re-apply them before each start. Rank 1 needs nothing. After the start, rank 0 logs `tp bootstrap: rank 0 listens on <TP_MASTER>:29587` and `ss -tn '( sport = :29587 )'` shows the followers' plan connections from their ring addresses.
+
+Measured on four DGX Sparks in a QSFP ring, NCCL backend, `./start-switchless.sh`, same image and session, single stream and four prose prompts of 512 tokens: 94.3 ms per decode round with the plan link on WiFi (two passes: 95.5, 93.1), 84.7 ms with it on the cable (85.3, 84.0). Four concurrent streams were the same in both (50.2 and 50.0 tok/s). In an earlier run with the plan link on WiFi, about 540 Mbit/s of iperf traffic on that link raised the round from 96 ms to 220–235 ms for the prompts that ran while the traffic was on; with the plan link on the cable the same traffic left the round time unchanged (85.0, 84.8 and 83.9 ms before, during and after).
+
+Leave `TP_MASTER` unset when `MASTER_ADDR` already is an address on the fabric, as on a switched ConnectX-7 setup.
 
 ---
 

@@ -150,6 +150,7 @@ common_env() {
   [[ -z "${TF_TP_ROCE_RELAY:-}" ]] || args+=(-e "TF_TP_ROCE_RELAY=${TF_TP_ROCE_RELAY}")
   [[ -z "${TF_TP_ROCE_RELAY_MAX_KB:-}" ]] || args+=(-e "TF_TP_ROCE_RELAY_MAX_KB=${TF_TP_ROCE_RELAY_MAX_KB}")
   [[ -z "${NCCL_IB_DISABLE:-}" ]] || args+=(-e "NCCL_IB_DISABLE=${NCCL_IB_DISABLE}")
+  [[ -z "${TP_MASTER:-}" ]] || args+=(-e "TF_TP_MASTER=${TP_MASTER}")
   [[ -z "${TF_TP_ROCE_RS:-}" ]] || args+=(-e "TF_TP_ROCE_RS=${TF_TP_ROCE_RS}")
   [[ -z "${TF_TP_ROCE_RS_CAPPED:-}" ]] || args+=(-e "TF_TP_ROCE_RS_CAPPED=${TF_TP_ROCE_RS_CAPPED}")
   [[ -z "${TF_TP_ROCE_SINGLE_KB:-}" ]] || args+=(-e "TF_TP_ROCE_SINGLE_KB=${TF_TP_ROCE_SINGLE_KB}")

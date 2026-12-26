@@ -18,6 +18,9 @@ NCCL_IB_HCA=rocep1s0f1,roceP2p1s0f1
 MODEL_DIR="$HOME/models/hf/Ergo-1.1T-EXL3-2.5bpw-mul1"
 DSPARK_DIR="$HOME/models/hf/Ergo-dspark"
 NFS_SERVER=10.80.0.1
+# Switchless ring only: rank 0's address on its cable to rank 1, so the TP plan link runs on the cable instead of
+# MASTER_ADDR (the LAN). Leave unset when MASTER_ADDR is already on the fabric. See "Plan link on the ring" in the README.
+# TP_MASTER=<rank 0 address on the rank 0 <-> rank 1 cable>
 
 # --- serving (5-bit Hadamard KV cache via TF_ERGO_KV5=1 by default for mul1) -----------------------------------------
 KV=fp8
